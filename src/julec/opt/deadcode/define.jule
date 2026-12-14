@@ -166,10 +166,13 @@ impl ObjectDeadCode {
 		// Collect live references based on initializer functions.
 		self.inits(pkg)
 
-		// collect api defines as live
+		// Collect api defines as live.
+		// Global variables with an initializer which is not a constant are live too,
+		// because the initializer is executed at program start-up and may have side effects.
+		// The things which the initializer refers are live as well.
 		obj::IterFiles(pkg, fn|mut file| {
 			for (_, mut v) in file.Vars {
-				if obj::HasDirective(v.AST.Directives, directive::Export) {
+				if obj::HasDirective(v.AST.Directives, directive::Export) || hasInitSideEffect(v) {
 					if !self.isLive[&sema::Var](v) {
 						self.fusePushLive(v)
 					}
@@ -426,4 +429,12 @@ fn isAllMethodsLive(s: &sema::Struct): bool {
 	return s == meta::Program.Runtime.Map ||
 		s == meta::Program.Runtime.MapIterator ||
 		s == meta::Program.Runtime.Pchan
+}
+
+// Reports whether the initializer of the global variable may have side effects.
+// The initializer of a global variable runs at program start-up, so the variable
+// must be kept unless it has no initializer or the initializer is a constant.
+// Constants have no side effects, anything else is conservatively assumed to have.
+fn hasInitSideEffect(v: &sema::Var): bool {
+	return v.Value != nil && !v.Value.IsConst()
 }
