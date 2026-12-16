@@ -1,0 +1,329 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+
+// Limit of the worklist steps per function, in steps per value.
+const stepsPerValue = 60
+
+// Interval analysis of an SSA function.
+//
+// The analysis is a worklist-driven abstract interpretation: every value has a range
+// which over-approximates the set of the numbers it can hold. Ranges only grow during
+// the ascending phase (phis are widened), then they are tightened by narrowing rounds.
+// If the step budget is exhausted the result is not used at all.
+struct solver {
+	f:      &ssa::Func
+	rng:    []Range
+	wrap:   []bool // The operation which produced the value may have wrapped around.
+	visits: []int
+	lenMax: i64
+	budget: int
+	failed: bool
+	order:  []int // Live values, in the order of the dominator-tree reverse post-order.
+
+	// Proof engine state.
+	edges:   [][]edge
+	roots:   []int
+	active:  []bool
+	activeC: []i64
+	steps:   int
+
+	// Number of phis and of site facts on the current proof path, and their numbers when a value became active.
+	phiDepth:  int
+	crossed:   []int
+	sibDepth:  int
+	activePhi: []int
+	activeSib: []int
+
+	// Cycle acceptance and the equality of the roots (see prove.jule): the number of crossed phis when a value became
+	// active, whether the query accepted an equality of the roots, and the phis of the cycles accepted in the query.
+	activeCr: []int
+	leafHit:  bool
+	cycPhis:  []int
+
+	// Refinements by root value, and the site of the proof being made (see prove.jule).
+	kids:      [][]int
+	siteBlock: int
+	siteID:    int
+}
+
+impl solver {
+	fn new(mut f: &ssa::Func, intBits: int): &solver {
+		n := len(f.Values)
+		mut s := &solver{
+			f:         f,
+			rng:       make([]Range, n),
+			wrap:      make([]bool, n),
+			visits:    make([]int, n),
+			active:    make([]bool, n),
+			activeC:   make([]i64, n),
+			activePhi: make([]int, n),
+			activeSib: make([]int, n),
+			activeCr:  make([]int, n),
+		}
+		for i in s.rng {
+			s.rng[i] = bottom()
+		}
+		// The largest length of a slice or string. On 64-bit targets, no memory can
+		// hold 2^60 elements (each is at least one byte), so that is used instead of
+		// the maximum int, which leaves room for the arithmetic on indexes to not wrap around.
+		mut top := fullRange(intBits, true).Hi
+		if intBits >= 64 {
+			top = 1 << 60
+		}
+		s.lenMax = top
+		s.budget = n*stepsPerValue + 1000
+		return s
+	}
+
+	fn full(*self, v: &ssa::Value): Range { return fullRange(v.Bits, v.Signed) }
+
+	// Gives integer types to the values created by the construction (phi, pi).
+	fn fixTypes(mut *self) {
+		mut changed := true
+		mut rounds := 0
+		for changed && rounds < 8; rounds++ {
+			changed = false
+			for _, id in self.order {
+				mut v := self.f.Values[id]
+				if v.Bits != 0 {
+					continue
+				}
+				match v.Op {
+				| ssa::OpPi | ssa::OpCopy:
+					a := self.f.Values[v.Args[0]]
+					if a.Bits != 0 {
+						v.Bits = a.Bits
+						v.Signed = a.Signed
+						changed = true
+					}
+				| ssa::OpPhi:
+					for _, a in v.Args {
+						if a < 0 {
+							continue
+						}
+						av := self.f.Values[a]
+						if av.Bits != 0 {
+							v.Bits = av.Bits
+							v.Signed = av.Signed
+							changed = true
+							break
+						}
+					}
+				|:
+				}
+			}
+		}
+	}
+
+	fn collect(mut *self) {
+		rpo := self.f.CFG.ReversePostorder()
+		for _, b in rpo {
+			for _, id in self.f.CFG.Blocks[b].Values {
+				if !self.f.Values[id].Dead {
+					self.order = append(self.order, id)
+				}
+			}
+		}
+	}
+
+	fn rangeOf(*self, id: int): Range {
+		if id < 0 {
+			return bottom()
+		}
+		return self.rng[id]
+	}
+
+	// Computes the range of the value from the ranges of its operands.
+	// The second result tells whether the operation may have wrapped around.
+	fn transfer(*self, v: &ssa::Value): (Range, bool) {
+		full := self.full(v)
+		nonNeg := Range{Lo: 0, Hi: self.lenMax}
+		match v.Op {
+		| ssa::OpConst:
+			return constRange(v.Aux), false
+		| ssa::OpUnknown:
+			return full, false
+		| OpLenUnknown | OpMemLen:
+			return nonNeg, false
+		| ssa::OpCopy:
+			return self.rng[v.Args[0]], false
+		| ssa::OpPhi:
+			mut r := bottom()
+			for _, a in v.Args {
+				if a >= 0 {
+					r = r.Join(self.rng[a])
+				}
+			}
+			return r, false
+		| ssa::OpPi:
+			xr := self.rng[v.Args[0]]
+			if len(v.Args) > 2 && v.Args[2] >= 0 && self.wrap[v.Args[2]] {
+				// The compared value wrapped around: the relation says nothing about x, except for the
+				// unsigned comparison idiom: uint(x) < n with a small n means 0 <= x < n.
+				if self.unsignedIdiom(v) {
+					mut ur := Range{Lo: 0, Hi: PosInf}
+					if v.Bits < 64 {
+						ur.Hi = (i64(1) << u64(v.Bits-1)) - 1
+					}
+					return xr.Meet(refineRange(ur, v.Aux, self.rng[v.Args[1]], v.Aux2, false)), false
+				}
+				return xr, false
+			}
+			ov := self.f.Values[v.Args[1]]
+			return refineRange(xr, v.Aux, self.rng[v.Args[1]], v.Aux2, ov.Bits >= 64 && ov.Signed), false
+		| OpNonNeg:
+			return self.rng[v.Args[0]].Meet(nonNeg), false
+		| OpRangeIdx:
+			l := self.rng[v.Args[0]]
+			if l.Bot {
+				return bottom(), false
+			}
+			if l.Hi == PosInf || l.Hi > self.lenMax {
+				return Range{Lo: 0, Hi: self.lenMax - 1}, false
+			}
+			if l.Hi <= 0 {
+				return bottom(), false
+			}
+			return Range{Lo: 0, Hi: l.Hi - 1}, false
+		| OpLenAdd:
+			a := self.rng[v.Args[0]]
+			b := self.rng[v.Args[1]]
+			if a.Bot || b.Bot {
+				return bottom(), false
+			}
+			r := addRange(a, b, full)
+			if r.Wrap || r.R.Hi > self.lenMax {
+				return Range{Lo: a.Lo + b.Lo, Hi: self.lenMax}, false
+			}
+			return r.R, false
+		| OpSubChecked:
+			h := self.rng[v.Args[0]]
+			l := self.rng[v.Args[1]]
+			if h.Bot || l.Bot {
+				return bottom(), false
+			}
+			mut lo := i64(0)
+			if h.HasLo() && l.HasHi() && h.Lo > l.Hi {
+				lo = h.Lo - l.Hi
+			}
+			mut hi := h.Hi
+			if hi == PosInf || hi > self.lenMax {
+				hi = self.lenMax
+			}
+			if lo > hi {
+				return bottom(), false
+			}
+			return Range{Lo: lo, Hi: hi}, false
+		| OpConv:
+			return self.conv(v, full)
+		| OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpShl | OpShr:
+			return self.arith(v, full)
+		}
+		return full, false
+	}
+
+	fn conv(*self, v: &ssa::Value, full: Range): (Range, bool) {
+		s := self.rng[v.Args[0]]
+		if s.Bot {
+			return bottom(), false
+		}
+		src := self.f.Values[v.Args[0]]
+		// An unbounded unsigned 64-bit value may be above the signed range.
+		bigU := !src.Signed && src.Bits >= 64 && s.Hi == PosInf
+		if s.Within(full) && !(bigU && v.Signed) {
+			return s, false
+		}
+		return full, true
+	}
+
+	fn arith(*self, v: &ssa::Value, full: Range): (Range, bool) {
+		a := self.rng[v.Args[0]]
+		b := self.rng[v.Args[1]]
+		if a.Bot || b.Bot {
+			return bottom(), false
+		}
+		match v.Op {
+		| OpAdd:
+			r := addRange(a, b, full)
+			return r.R, r.Wrap
+		| OpSub:
+			r := subRange(a, b, full)
+			return r.R, r.Wrap
+		| OpMul:
+			r := mulRange(a, b, full)
+			return r.R, r.Wrap
+		| OpDiv:
+			return divRange(a, b, full), false
+		| OpRem:
+			return remRange(a, b, full), false
+		| OpAnd:
+			return andRange(a, b, full), false
+		| OpOr | OpXor:
+			return orXorRange(a, b, full), false
+		| OpShl:
+			r := shlRange(a, b, full)
+			return r.R, r.Wrap
+		| OpShr:
+			return shrRange(a, b, full, v.Bits), false
+		|:
+		}
+		return full, false
+	}
+
+	// Runs the analysis, returns false if it did not complete.
+	fn solve(mut *self): bool {
+		self.f.ComputeUsers()
+		self.collect()
+		self.fixTypes()
+		mut wl := ssa::Worklist.New(len(self.f.Values))
+		for _, id in self.order {
+			wl.Push(id)
+		}
+		for !wl.Empty() {
+			self.budget--
+			if self.budget < 0 {
+				self.failed = true
+				return false
+			}
+			id := wl.Pop()
+			v := self.f.Values[id]
+			nr, nw := self.transfer(v)
+			old := self.rng[id]
+			mut nn := old.Join(nr)
+			if v.Op == ssa::OpPhi && self.visits[id] >= 2 && !nn.Equal(old) {
+				nn = old.Widen(nn, self.full(v), self.lenMax)
+			}
+			wrapped := self.wrap[id] || nw
+			if nn.Equal(old) && wrapped == self.wrap[id] {
+				continue
+			}
+			self.rng[id] = nn
+			self.wrap[id] = wrapped
+			self.visits[id]++
+			for _, u in self.f.Users[id] {
+				wl.Push(u)
+			}
+		}
+		// Narrowing.
+		mut pass := 0
+		for pass < 2; pass++ {
+			for _, id in self.order {
+				v := self.f.Values[id]
+				nr, nw := self.transfer(v)
+				old := self.rng[id]
+				nn := old.Meet(nr)
+				if nn.Bot && !old.Bot {
+					// Empty means unreachable for the abstraction; keep the old range, as
+					// nothing is gained by claiming it.
+					continue
+				}
+				self.rng[id] = nn
+				self.wrap[id] = nw
+			}
+		}
+		return true
+	}
+}

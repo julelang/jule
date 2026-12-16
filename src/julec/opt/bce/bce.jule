@@ -1,0 +1,152 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+/// Bounds check elimination.
+///
+/// The package decides which indexing operations of a function can never fail, using
+/// an SSA-based range analysis:
+///
+///  1. The function body (sema HIR) is lowered into a control flow graph of pre-SSA values
+///     where local integer variables, and the lengths of local slices and strings, are variables
+///     (lower.jule, lowexpr.jule). Everything which is not understood is conservatively modeled
+///     as an unknown value or as a clobber of the memory.
+///  2. The julec/opt/ssa package builds SSA form with phis and refinement (pi) nodes at the
+///     branches, so the facts of conditions are attached to the values.
+///  3. A worklist solver computes the interval of every value, with the wrap-around
+///     semantic of the integer types (solve.jule).
+///  4. A difference-constraint prover answers questions like "index <= length-1" for
+///     the relational facts which intervals can not express (prove.jule).
+///
+/// An indexing operation is reported as safe only if its failure is impossible on
+/// every execution. A function which can not be analyzed completely is left alone.
+
+use "julec/opt/ssa"
+use "std/jule/sema"
+
+// Bounds check analyzer. One analyzer can analyze many functions, the results are kept.
+//
+// The verdict is per indexing expression (its identity), and a check is removed only if
+// every site which was lowered for the expression has been proven: one site which is kept,
+// even from another analysis of the same expression, keeps the check.
+struct Analyzer {
+	safe: map[uintptr]bool
+	kept: map[uintptr]bool
+
+	// Counters, for tests and debugging.
+	Sites:   int
+	Removed: int
+}
+
+impl Analyzer {
+	// Returns new analyzer.
+	fn New(): &Analyzer {
+		return &Analyzer{
+			safe: make(map[uintptr]bool),
+			kept: make(map[uintptr]bool),
+		}
+	}
+
+	// Reports whether the indexing operation was proven to be in bounds.
+	fn IsSafe(*self, e: &sema::IndexingExpr): bool {
+		k := uintptr(e)
+		return self.safe[k] && !self.kept[k]
+	}
+
+	// Keeps the checks of all the sites: the analysis of the function did not complete.
+	fn keepAll(mut *self, sites: []Site) {
+		for _, st in sites {
+			self.kept[uintptr(st.Expr)] = true
+		}
+	}
+
+	// Analyzes the function and the anonymous functions in it.
+	fn Analyze(mut *self, mut f: &sema::FuncIns) {
+		if f == nil || f.Scope == nil {
+			return
+		}
+		self.scope(f.Scope, nil)
+	}
+
+	fn scope(mut *self, mut body: &sema::Scope, captured: []&sema::Var) {
+		mut sc := scanner.new()
+		for _, v in captured {
+			sc.escaped[uintptr(v)] = true
+		}
+		sc.scope(body)
+		mut l := lowerer.new(sc)
+		l.lowerScope(body)
+		l.flush()
+		for (_, mut a) in sc.anons {
+			if a.Func != nil && a.Func.Scope != nil {
+				self.scope(a.Func.Scope, a.Captured)
+			}
+		}
+		if l.bail || len(l.sites) == 0 {
+			self.keepAll(l.sites)
+			return
+		}
+		ssa::Construct(l.f)
+		if !wellFormed(l.f) {
+			self.keepAll(l.sites)
+			return
+		}
+		mut s := solver.new(l.f, l.intBits)
+		if !s.solve() {
+			self.keepAll(l.sites)
+			return
+		}
+		s.buildGraph()
+		for _, st in l.sites {
+			site := l.f.Values[st.Val]
+			self.Sites++
+			if site.Dead || !s.siteSafe(site) {
+				self.kept[uintptr(st.Expr)] = true
+				continue
+			}
+			self.safe[uintptr(st.Expr)] = true
+			self.Removed++
+		}
+	}
+}
+
+// Reports whether the operands of every value are in place, so the analysis can not
+// walk off its tables. A lowering gap would otherwise crash the compiler; an
+// ill-formed function is simply not optimized.
+fn wellFormed(f: &ssa::Func): bool {
+	n := len(f.Values)
+	for _, bl in f.CFG.Blocks {
+		for _, id in bl.Values {
+			v := f.Values[id]
+			if v.Dead {
+				continue
+			}
+			match v.Op {
+			| ssa::OpPhi:
+				for _, a in v.Args {
+					if a >= n {
+						return false
+					}
+				}
+			| OpSite:
+				if len(v.Args) != 2 || v.Args[0] < 0 || v.Args[0] >= n || v.Args[1] >= n {
+					return false
+				}
+			| ssa::OpPi:
+				if len(v.Args) < 2 || v.Args[0] < 0 || v.Args[1] < 0 || v.Args[0] >= n || v.Args[1] >= n {
+					return false
+				}
+				if len(v.Args) > 2 && v.Args[2] >= n {
+					return false
+				}
+			|:
+				for _, a in v.Args {
+					if a < 0 || a >= n {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}

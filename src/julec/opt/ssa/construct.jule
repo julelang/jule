@@ -1,0 +1,416 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// SSA construction.
+//
+// The input function is in pre-SSA form: variables are read and written with
+// OpLoadVar, OpStoreVar and OpPiVar values. Construct converts it to SSA form:
+//
+//  1. Builds the dominator tree and the dominance frontiers.
+//  2. Places phi values on the iterated dominance frontier of the definitions
+//     of each variable. Only variables which are read before being written in some
+//     block ("global names") need phis (semi-pruned SSA).
+//  3. Renames the variables with a preorder walk of the dominator tree and
+//     per-variable stacks of reaching definitions. Loads are replaced by the
+//     reaching definition, stores are removed, and refinement requests
+//     (OpPiVar) become OpPi values which are also new definitions.
+//  4. Removes trivial phis (phis with a single distinct non-self operand) and
+//     unused phis, then computes the def-use information.
+//
+// Blocks which are unreachable from the entry are emptied: they have no
+// dominator information, so no value of them can be trusted.
+fn Construct(mut f: &Func) {
+	mut c := constructor{f: f}
+	c.run()
+}
+
+struct constructor {
+	f:       &Func
+	repl:    []int   // Load value -> replacement, -1 if none.
+	undef:   []int   // Per variable undefined value, -1 if not created.
+	stacks:  [][]int // Per variable stack of reaching definitions.
+	undo:    []int   // Variables of pushed definitions, in order.
+	phiOf:   [][]int // Per block, the phis placed in the block.
+	phiRepl: []int   // Removed phi -> replacement.
+	nuses:   []int
+}
+
+impl constructor {
+	fn run(mut *self) {
+		mut f := self.f
+		f.Dom = DomTree.Build(f.CFG)
+
+		// Empty the unreachable blocks.
+		for (_, mut b) in f.CFG.Blocks {
+			if f.Dom.Reachable(b.ID) {
+				continue
+			}
+			for _, id in b.Values {
+				f.Values[id].Dead = true
+			}
+			b.Values = b.Values[:0]
+			b.Ctrl = -1
+		}
+
+		self.undef = make([]int, f.NumVars)
+		for i in self.undef {
+			self.undef[i] = -1
+		}
+		self.stacks = make([][]int, f.NumVars)
+		self.phiOf = make([][]int, len(f.CFG.Blocks))
+		self.placePhis()
+		self.repl = make([]int, len(f.Values))
+		for i in self.repl {
+			self.repl[i] = -1
+		}
+		self.rename()
+		self.removeDeadValues()
+		self.simplifyPhis()
+		f.ComputeUsers()
+	}
+
+	// Finds the blocks which define each variable and the variables which
+	// are read before they are written in some block.
+	fn placePhis(mut *self) {
+		mut f := self.f
+		mut defBlocks := make([][]int, f.NumVars)
+		mut global := make([]bool, f.NumVars)
+		mut stamp := make([]int, f.NumVars) // Block ID+1 which last defined the variable.
+		for _, bid in f.Dom.RPO {
+			b := f.CFG.Blocks[bid]
+			for _, id in b.Values {
+				v := f.Values[id]
+				match v.Op {
+				| OpLoadVar:
+					if stamp[v.Var] != bid+1 {
+						global[v.Var] = true
+					}
+				| OpStoreVar:
+					if stamp[v.Var] != bid+1 {
+						stamp[v.Var] = bid + 1
+						defBlocks[v.Var] = append(defBlocks[v.Var], bid)
+					}
+				| OpPiVar:
+					if stamp[v.Var] != bid+1 {
+						global[v.Var] = true
+						stamp[v.Var] = bid + 1
+						defBlocks[v.Var] = append(defBlocks[v.Var], bid)
+					}
+				}
+			}
+		}
+		for variable in defBlocks {
+			if !global[variable] {
+				continue
+			}
+			for _, bid in f.Dom.IteratedFrontier(defBlocks[variable]) {
+				b := f.CFG.Blocks[bid]
+				id := f.newValue(bid, OpPhi, [])
+				mut phi := f.Values[id]
+				phi.Var = variable
+				phi.Args = make([]int, len(b.Preds))
+				for i in phi.Args {
+					phi.Args[i] = -1
+				}
+				self.phiOf[bid] = append(self.phiOf[bid], id)
+			}
+		}
+		// Insert the phis at the start of their blocks.
+		for (_, mut b) in f.CFG.Blocks {
+			phis := self.phiOf[b.ID]
+			if len(phis) == 0 {
+				continue
+			}
+			mut nv := make([]int, 0, len(phis)+len(b.Values))
+			nv = append(nv, phis...)
+			nv = append(nv, b.Values...)
+			b.Values = nv
+		}
+	}
+
+	fn top(mut *self, variable: int): int {
+		s := self.stacks[variable]
+		if len(s) > 0 {
+			return s[len(s)-1]
+		}
+		if self.undef[variable] == -1 {
+			mut f := self.f
+			id := f.newValue(f.CFG.Entry, OpUnknown, [])
+			f.Values[id].Var = variable
+			f.Values[id].Aux = -1
+			f.Values[id].Dead = false
+			// The undefined value lives in the entry block.
+			mut entry := f.CFG.Blocks[f.CFG.Entry]
+			entry.Values = append(entry.Values, id)
+			self.undef[variable] = id
+			self.repl = append(self.repl, -1)
+		}
+		return self.undef[variable]
+	}
+
+	fn push(mut *self, variable: int, value: int) {
+		self.stacks[variable] = append(self.stacks[variable], value)
+		self.undo = append(self.undo, variable)
+	}
+
+	fn resolve(*self, x: int): int {
+		if x >= 0 && x < len(self.repl) && self.repl[x] != -1 {
+			return self.repl[x]
+		}
+		return x
+	}
+
+	fn enter(mut *self, bid: int) {
+		mut f := self.f
+		mut b := f.CFG.Blocks[bid]
+		for _, id in b.Values {
+			mut v := f.Values[id]
+			match v.Op {
+			| OpPhi:
+				self.push(v.Var, id)
+			| OpLoadVar:
+				self.repl[id] = self.top(v.Var)
+				v.Dead = true
+			| OpStoreVar:
+				self.push(v.Var, self.resolve(v.Args[0]))
+				v.Dead = true
+			| OpPiVar:
+				// Pre-SSA operands are [other, extra...]. The result is [refined, other, extra...].
+				cur := self.top(v.Var)
+				mut na := make([]int, 0, len(v.Args)+1)
+				na = append(na, cur)
+				for _, a in v.Args {
+					na = append(na, self.resolve(a))
+				}
+				v.Op = OpPi
+				v.Args = na
+				self.push(v.Var, id)
+			|:
+				mut i := 0
+				for i < len(v.Args); i++ {
+					v.Args[i] = self.resolve(v.Args[i])
+				}
+			}
+		}
+		if b.Ctrl >= 0 {
+			b.Ctrl = self.resolve(b.Ctrl)
+		}
+		for i, s in b.Succs {
+			k := b.SuccIdx[i]
+			for _, pid in self.phiOf[s] {
+				mut phi := f.Values[pid]
+				phi.Args[k] = self.top(phi.Var)
+			}
+		}
+	}
+
+	// Renames variables using an explicit-stack preorder walk of the dominator tree.
+	fn rename(mut *self) {
+		f := self.f
+		mut blocks := make([]int, 0, 32)
+		mut nexts := make([]int, 0, 32)
+		mut marks := make([]int, 0, 32)
+		self.enter(f.CFG.Entry)
+		blocks = append(blocks, f.CFG.Entry)
+		nexts = append(nexts, 0)
+		marks = append(marks, 0)
+		for len(blocks) > 0 {
+			t := len(blocks) - 1
+			children := f.Dom.Children[blocks[t]]
+			if nexts[t] < len(children) {
+				child := children[nexts[t]]
+				nexts[t]++
+				mark := len(self.undo)
+				self.enter(child)
+				blocks = append(blocks, child)
+				nexts = append(nexts, 0)
+				marks = append(marks, mark)
+				continue
+			}
+			// Leave the block: pop its definitions.
+			for len(self.undo) > marks[t] {
+				variable := self.undo[len(self.undo)-1]
+				self.undo = self.undo[:len(self.undo)-1]
+				mut s := self.stacks[variable]
+				self.stacks[variable] = s[:len(s)-1]
+			}
+			blocks = blocks[:t]
+			nexts = nexts[:t]
+			marks = marks[:t]
+		}
+	}
+
+	// Removes the loads and stores from the blocks.
+	fn removeDeadValues(mut *self) {
+		mut f := self.f
+		for (_, mut b) in f.CFG.Blocks {
+			mut out := make([]int, 0, len(b.Values))
+			for _, id in b.Values {
+				if !f.Values[id].Dead {
+					out = append(out, id)
+				}
+			}
+			b.Values = out
+		}
+	}
+
+	fn follow(*self, mut x: int): int {
+		for x >= 0 && x < len(self.phiRepl) && self.phiRepl[x] != -1 {
+			x = self.phiRepl[x]
+		}
+		return x
+	}
+
+	// Removes trivial phis and unused phis.
+	fn simplifyPhis(mut *self) {
+		mut f := self.f
+		n := len(f.Values)
+		self.phiRepl = make([]int, n)
+		for i in self.phiRepl {
+			self.phiRepl[i] = -1
+		}
+		f.ComputeUsers()
+		mut wl := Worklist.New(n)
+		for _, b in f.CFG.Blocks {
+			for _, id in b.Values {
+				if f.Values[id].Op == OpPhi {
+					wl.Push(id)
+				}
+			}
+		}
+		for !wl.Empty() {
+			id := wl.Pop()
+			mut p := f.Values[id]
+			if p.Dead {
+				continue
+			}
+			mut same := -1
+			mut trivial := true
+			for _, a in p.Args {
+				if a == id || a == -1 || a == same {
+					continue
+				}
+				if same != -1 {
+					trivial = false
+					break
+				}
+				same = a
+			}
+			if !trivial {
+				continue
+			}
+			if same == -1 {
+				// Only self references or no reachable input.
+				same = self.top(p.Var)
+				// top() may have appended to Values; keep arrays in step.
+				for len(self.phiRepl) < len(f.Values) {
+					self.phiRepl = append(self.phiRepl, -1)
+				}
+				for len(f.Users) < len(f.Values) {
+					f.Users = append(f.Users, nil)
+				}
+			}
+			p.Dead = true
+			self.phiRepl[id] = same
+			for _, uid in f.Users[id] {
+				mut u := f.Values[uid]
+				if u.Dead || uid == id {
+					continue
+				}
+				mut i := 0
+				for i < len(u.Args); i++ {
+					if u.Args[i] == id {
+						u.Args[i] = same
+						f.Users[same] = append(f.Users[same], uid)
+					}
+				}
+				if u.Op == OpPhi {
+					wl.Push(uid)
+				}
+			}
+			f.Users[id] = nil
+			// The replacement may now be trivial too if it is a phi.
+			if f.Values[same].Op == OpPhi {
+				wl.Push(same)
+			}
+		}
+		// Rewrite branch conditions and sweep.
+		for (_, mut b) in f.CFG.Blocks {
+			if b.Ctrl >= 0 {
+				b.Ctrl = self.follow(b.Ctrl)
+			}
+			mut out := make([]int, 0, len(b.Values))
+			for _, id in b.Values {
+				if !f.Values[id].Dead {
+					out = append(out, id)
+				}
+			}
+			b.Values = out
+		}
+		// Phi arguments may still point to removed phis through stale lists.
+		for _, b in f.CFG.Blocks {
+			for _, id in b.Values {
+				mut v := f.Values[id]
+				mut i := 0
+				for i < len(v.Args); i++ {
+					v.Args[i] = self.follow(v.Args[i])
+				}
+			}
+		}
+		self.pruneUnusedPhis()
+	}
+
+	// Removes the phis which have no users (transitively).
+	fn pruneUnusedPhis(mut *self) {
+		mut f := self.f
+		n := len(f.Values)
+		self.nuses = make([]int, n)
+		for _, b in f.CFG.Blocks {
+			for _, id in b.Values {
+				v := f.Values[id]
+				for _, a in v.Args {
+					if a >= 0 && a != id {
+						self.nuses[a]++
+					}
+				}
+			}
+			if b.Ctrl >= 0 {
+				self.nuses[b.Ctrl]++
+			}
+		}
+		mut wl := Worklist.New(n)
+		for _, b in f.CFG.Blocks {
+			for _, id in b.Values {
+				if f.Values[id].Op == OpPhi && self.nuses[id] == 0 {
+					wl.Push(id)
+				}
+			}
+		}
+		for !wl.Empty() {
+			id := wl.Pop()
+			mut p := f.Values[id]
+			if p.Dead || self.nuses[id] != 0 {
+				continue
+			}
+			p.Dead = true
+			for _, a in p.Args {
+				if a >= 0 && a != id {
+					self.nuses[a]--
+					if f.Values[a].Op == OpPhi && self.nuses[a] == 0 {
+						wl.Push(a)
+					}
+				}
+			}
+		}
+		for (_, mut b) in f.CFG.Blocks {
+			mut out := make([]int, 0, len(b.Values))
+			for _, id in b.Values {
+				if !f.Values[id].Dead {
+					out = append(out, id)
+				}
+			}
+			b.Values = out
+		}
+	}
+}

@@ -1158,20 +1158,6 @@ impl scopeCoder {
 		self.oc.write(")")
 	}
 
-	fn typeAssertionAssignUnsafe(mut &self, mut a: &sema::MultiAssign, mut uc: &cst::UnsafeTypeAssertionExpr) {
-		if a.Left[0] != nil {
-			self.oc.ec.possibleRefExpr(a.Left[0].Model)
-			self.oc.write(" = ")
-		}
-		self.oc.ec.unsafeTypeAssertion(uc)
-		if a.Left[1] != nil {
-			self.oc.write(";\n")
-			self.oc.indent()
-			self.oc.ec.possibleRefExpr(a.Left[1].Model)
-			self.oc.write(" = true")
-		}
-	}
-
 	fn multiAssign(mut &self, mut a: &sema::MultiAssign) {
 		// Write declarations without no initialization.
 		// It will initialize with assignments.
@@ -1188,12 +1174,6 @@ impl scopeCoder {
 			return
 		| &sema::TypeAssertionExpr:
 			self.typeAssertionAssign(a)
-			return
-		| &cst::UnsafeTypeAssertionExpr:
-			// We avoiding misanalysis for assertion casting expressions here.
-			// Since we know the casting result, assign directly with no analysis.
-			mut uc := r.(&cst::UnsafeTypeAssertionExpr)
-			self.typeAssertionAssignUnsafe(a, uc)
 			return
 		| &sema::ChanRecv:
 			self.chanRecvAssign(a)
@@ -1950,14 +1930,6 @@ impl scopeCoder {
 		self.oc.write(");")
 	}
 
-	fn swap(mut &self, mut m: &cst::SwapExpr) {
-		self.oc.write("std::swap(")
-		self.oc.ec.possibleRefExpr(m.Left.Model)
-		self.oc.write(", ")
-		self.oc.ec.possibleRefExpr(m.Right.Model)
-		self.oc.write(")")
-	}
-
 	fn errorForwarding(mut &self, mut m: &cst::ErrorForwardingExpr) {
 		hasDefer := m.Func.Decl != nil &&
 			m.Func.Decl.Flags&sema::F_HAS_DEFER != 0
@@ -2146,12 +2118,8 @@ impl scopeCoder {
 			self.returnStmt(stmt.(&sema::Return))
 		| &sema::Throw:
 			self.throwStmt(stmt.(&sema::Throw))
-		| &cst::PushToSliceExpr:
-			self.oc.ec.pushToSlice(stmt.(&cst::PushToSliceExpr))
 		| &cst::MutableSlicingExpr:
 			self.mutableSlicing(stmt.(&cst::MutableSlicingExpr))
-		| &cst::SwapExpr:
-			self.swap(stmt.(&cst::SwapExpr))
 		| &cst::ErrorForwardingExpr:
 			self.errorForwarding(stmt.(&cst::ErrorForwardingExpr))
 		| &cst::StringRuneIter:

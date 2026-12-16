@@ -759,6 +759,31 @@ impl exprCoder {
 		self.oc.write(")")
 	}
 
+	// Writes the read of the asserted value of the dynamic data: cast<T>() or cast_ptr<T>().
+	// Map and channel types are handled as smart pointers, because this kind of types is
+	// implemented as smart pointers at machine code level.
+	fn assertionCast(mut &self, mut t: &sema::Type) {
+		match {
+		| t.Sptr() != nil:
+			self.oc.write("cast_ptr<")
+			self.oc.tc.kind(&self.oc.Buf, t.Sptr().Value)
+		| t.Map() != nil:
+			self.oc.write("cast_ptr<")
+			mp := t.Map()
+			mut mps := obj::FindStructGenericInstance(meta::Program.Runtime.Map, mp.Key, mp.Value)
+			self.oc.tc.structureIns(&self.oc.Buf, mps)
+		| t.Chan() != nil:
+			self.oc.write("cast_ptr<")
+			ch := t.Chan()
+			mut chs := obj::FindStructGenericInstance(meta::Program.Runtime.Pchan, ch.Value)
+			self.oc.tc.structureIns(&self.oc.Buf, chs)
+		|:
+			self.oc.write("cast<")
+			self.oc.tc.kind(&self.oc.Buf, t)
+		}
+		self.oc.write(">()")
+	}
+
 	fn typeAssertion(mut &self, mut m: &sema::TypeAssertionExpr) {
 		self.possibleRefExpr(m.Expr.Model)
 		self.oc.write(".must_ok_type(\"")
@@ -768,28 +793,7 @@ impl exprCoder {
 			self.oc.write("&" + anyTypeIdent)
 			self.oc.write(conv::Itoa(self.oc.pushAnyType(m.Type)))
 			self.oc.write(").")
-			// We handling map and channel types as smart pointer,
-			// because this kind types implemented as smart pointers
-			// at machine code level.
-			match {
-			| m.Type.Sptr() != nil:
-				self.oc.write("cast_ptr<")
-				self.oc.tc.kind(&self.oc.Buf, m.Type.Sptr().Value)
-			| m.Type.Map() != nil:
-				self.oc.write("cast_ptr<")
-				mp := m.Type.Map()
-				mut mps := obj::FindStructGenericInstance(meta::Program.Runtime.Map, mp.Key, mp.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, mps)
-			| m.Type.Chan() != nil:
-				self.oc.write("cast_ptr<")
-				ch := m.Type.Chan()
-				mut chs := obj::FindStructGenericInstance(meta::Program.Runtime.Pchan, ch.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, chs)
-			|:
-				self.oc.write("cast<")
-				self.oc.tc.kind(&self.oc.Buf, m.Type)
-			}
-			self.oc.write(">()")
+			self.assertionCast(m.Type)
 			return
 		}
 		if m.Expr.Type.Trait() != nil {
@@ -798,31 +802,22 @@ impl exprCoder {
 			self.oc.write("_mptr_data")
 			self.oc.write(conv::Itoa(obj::FindTraitTypeOffset(m.Expr.Type.Trait(), m.Type)))
 			self.oc.write(").")
-			// We handling map and channel types as smart pointer,
-			// because this kind types implemented as smart pointers
-			// at machine code level.
-			match {
-			| m.Type.Sptr() != nil:
-				self.oc.write("cast_ptr<")
-				self.oc.tc.kind(&self.oc.Buf, m.Type.Sptr().Value)
-			| m.Type.Map() != nil:
-				self.oc.write("cast_ptr<")
-				mp := m.Type.Map()
-				mut mps := obj::FindStructGenericInstance(meta::Program.Runtime.Map, mp.Key, mp.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, mps)
-			| m.Type.Chan() != nil:
-				self.oc.write("cast_ptr<")
-				ch := m.Type.Chan()
-				mut chs := obj::FindStructGenericInstance(meta::Program.Runtime.Pchan, ch.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, chs)
-			|:
-				self.oc.write("cast<")
-				self.oc.tc.kind(&self.oc.Buf, m.Type)
-			}
-			self.oc.write(">()")
+			self.assertionCast(m.Type)
 			return
 		}
 		panic("unreachable")
+	}
+
+	// Type assertion which the dynamic assertion analysis proved to succeed: same as
+	// [typeAssertion] without the check of the dynamic type (and of nil).
+	// The operand is evaluated exactly once, as in the checked form.
+	fn unsafeTypeAssertion(mut &self, mut m: &cst::UnsafeTypeAssertionExpr) {
+		if !obj::IsAny(m.Base.Expr.Type) && m.Base.Expr.Type.Trait() == nil {
+			panic("cxx: implementation mistake, this panic call should be unreachable")
+		}
+		self.possibleRefExpr(m.Base.Expr.Model)
+		self.oc.write(".")
+		self.assertionCast(m.Base.Type)
 	}
 
 	// Casting expression.
@@ -2009,59 +2004,6 @@ impl exprCoder {
 		}
 	}
 
-	fn pushToSlice(mut &self, mut m: &cst::PushToSliceExpr) {
-		// Use l-value advantage and define reference variable to destination
-		// in the child scope to avoid potential repeated high-cost memory access overhead.
-		const destIdent = "__jule_push_dest"
-
-		mut s := m.Base.Elements.Model.(&sema::SliceExpr)
-
-		self.oc.write("{ ")
-		self.oc.tc.asSlice(&self.oc.Buf, s.ElemType)
-
-		mut ptr := false
-		match type m.Base.Dest.Model {
-		| &sema::UnaryExpr:
-			// Use raw pointer directly if exist.
-			mut u := m.Base.Dest.Model.(&sema::UnaryExpr)
-			if u.Expr.Type.Ptr() != nil {
-				self.oc.write(" *" + destIdent + " = ")
-				self.possibleRefExpr(u.Expr.Model)
-				self.oc.write("; ")
-				ptr = true
-				break
-			}
-			fall
-		|:
-			self.oc.write(" &" + destIdent + " = ")
-			self.possibleRefExpr(m.Base.Dest.Model)
-			self.oc.write("; ")
-		}
-		// Pushed more than single item.
-		// Pre-allocate enough capacity if not exist for appendation.
-		mut ins := obj::FindFuncGenericInstance(meta::Program.Runtime.Prememappend, m.Base.Dest.Type, s.ElemType)
-		self.oc.ic.funcIns(&self.oc.Buf, ins)
-		self.oc.write("(")
-		if !ptr {
-			self.oc.write("&")
-		}
-		self.oc.write(destIdent + ", ")
-		self.oc.write(conv::Itoa(len(s.Elems)))
-		self.oc.write("); ")
-		for (_, mut e) in s.Elems {
-			self.oc.write(destIdent)
-			// Use the "__push" method to skip allocation boundary checking.
-			if ptr {
-				self.oc.write("->__push(")
-			} else {
-				self.oc.write(".__push(")
-			}
-			self.possibleRefExpr(e.Model)
-			self.oc.write("); ")
-		}
-		self.oc.write("}")
-	}
-
 	fn appendCall(mut &self, mut m: &sema::BuiltinAppendCallExpr) {
 		mut ins := obj::FindFuncGenericInstance(meta::Program.Runtime.Memappend, m.Dest.Type, m.Elements.Type)
 		self.oc.ic.funcIns(&self.oc.Buf, ins)
@@ -2350,37 +2292,6 @@ impl exprCoder {
 		}
 	}
 
-	fn unsafeTypeAssertion(mut &self, mut m: &cst::UnsafeTypeAssertionExpr) {
-		match {
-		| obj::IsAny(m.Base.Expr.Type):
-			self.possibleRefExpr(m.Base.Expr.Model)
-			// We handling map and channel types as smart pointer,
-			// because this kind types implemented as smart pointers
-			// at machine code level.
-			match {
-			| m.Base.Type.Sptr() != nil:
-				self.oc.write(".cast_ptr<")
-				self.oc.tc.kind(&self.oc.Buf, m.Base.Type.Sptr().Value)
-			| m.Base.Type.Map() != nil:
-				self.oc.write(".cast_ptr<")
-				mp := m.Base.Type.Map()
-				mut mps := obj::FindStructGenericInstance(meta::Program.Runtime.Map, mp.Key, mp.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, mps)
-			| m.Base.Type.Chan() != nil:
-				self.oc.write(".cast_ptr<")
-				ch := m.Base.Type.Chan()
-				mut chs := obj::FindStructGenericInstance(meta::Program.Runtime.Pchan, ch.Value)
-				self.oc.tc.structureIns(&self.oc.Buf, chs)
-			|:
-				self.oc.write(".cast<")
-				self.oc.tc.kind(&self.oc.Buf, m.Base.Type)
-			}
-			self.oc.write(">()")
-		|:
-			panic("cxx: implementation mistake, this panic call should be unreachable")
-		}
-	}
-
 	fn stringConcat(mut &self, mut m: &cst::StringConcatExpr) {
 		self.oc.write("({ " + typeInt + " size = 0; ")
 		for (i, mut p) in m.Parts {
@@ -2526,8 +2437,6 @@ impl exprCoder {
 			self.typeAssertion(m.(&sema::TypeAssertionExpr))
 		| &sema::AddrcallExpr:
 			self.addrcallExpr(m.(&sema::AddrcallExpr))
-		| &cst::UnsafeBinaryExpr:
-			self.unsafeBinary(m.(&cst::UnsafeBinaryExpr).Node)
 		| &cst::StringCompExpr:
 			self.stringComp(m.(&cst::StringCompExpr))
 		| &cst::EmptyCompareExpr:

@@ -1,0 +1,601 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Abstract domain of the bounds check elimination: integer intervals.
+//
+// An interval [Lo, Hi] over-approximates the set of mathematical integer values that an
+// SSA value may take. The lattice is ordered by inclusion:
+//
+//	bottom (Bot) = no value (unreachable)  <  any interval  <  top = full range of the type
+//
+// Endpoints are 64-bit signed integers with two sentinels:
+//
+//	NegInf (= min i64): the lower bound is unknown (but not below the type's minimum)
+//	PosInf (= max i64): the upper bound is unknown (but not above the type's maximum)
+//
+// A sentinel never claims a finite bound. This matters for 64-bit unsigned types
+// whose true maximum (2^64-1) is not representable: their upper endpoint is PosInf
+// and every operation that could grow past it must degrade to the full range.
+//
+// All arithmetic follows the wrap-around semantic of the target types: when the
+// mathematical result may leave the range of the type, the result is the full range
+// of the type, and the operation is reported as possibly wrapping. Relational facts that
+// rely on mathematical arithmetic (such as x+1 > x) are only used if the operation
+// cannot wrap.
+const (
+	PosInf: i64 = 9223372036854775807
+	NegInf: i64 = -9223372036854775808
+)
+
+// Integer interval.
+struct Range {
+	Lo:  i64
+	Hi:  i64
+	Bot: bool
+}
+
+// Returns the bottom element.
+fn bottom(): Range { return Range{Bot: true} }
+
+// Returns the singleton interval of the constant.
+fn constRange(x: i64): Range { return Range{Lo: x, Hi: x} }
+
+// Returns the range of all values of the integer type.
+// bits == 0 is used for non-integer values and gives the top of the 64-bit signed range.
+fn fullRange(bits: int, signed: bool): Range {
+	if bits <= 0 || bits >= 64 {
+		if signed || bits <= 0 {
+			return Range{Lo: NegInf, Hi: PosInf}
+		}
+		return Range{Lo: 0, Hi: PosInf}
+	}
+	if signed {
+		half := i64(1) << u64(bits-1)
+		return Range{Lo: -half, Hi: half - 1}
+	}
+	return Range{Lo: 0, Hi: (i64(1) << u64(bits)) - 1}
+}
+
+impl Range {
+	fn IsConst(*self): bool { return !self.Bot && self.Lo == self.Hi && self.Lo != NegInf && self.Lo != PosInf }
+	fn HasLo(*self): bool { return !self.Bot && self.Lo != NegInf }
+	fn HasHi(*self): bool { return !self.Bot && self.Hi != PosInf }
+	fn Equal(*self, o: Range): bool {
+		if self.Bot || o.Bot {
+			return self.Bot == o.Bot
+		}
+		return self.Lo == o.Lo && self.Hi == o.Hi
+	}
+
+	// Least upper bound.
+	fn Join(*self, o: Range): Range {
+		if self.Bot {
+			return o
+		}
+		if o.Bot {
+			return *self
+		}
+		mut r := *self
+		if o.Lo < r.Lo {
+			r.Lo = o.Lo
+		}
+		if o.Hi > r.Hi {
+			r.Hi = o.Hi
+		}
+		return r
+	}
+
+	// Greatest lower bound. The result is bottom if the intervals are disjoint.
+	fn Meet(*self, o: Range): Range {
+		if self.Bot || o.Bot {
+			return bottom()
+		}
+		mut r := *self
+		if o.Lo > r.Lo {
+			r.Lo = o.Lo
+		}
+		if o.Hi < r.Hi {
+			r.Hi = o.Hi
+		}
+		if r.Lo > r.Hi {
+			return bottom()
+		}
+		return r
+	}
+
+	// Widening: endpoints which moved are pushed to the next threshold: lim (or -lim)
+	// if the new endpoint is inside it, otherwise the limit of the type. The threshold
+	// is the largest length, so loops bounded by lengths stabilize at a bound that
+	// arithmetic can still add small steps to without wrapping around.
+	// Guarantees that an ascending chain stabilizes after a few steps.
+	fn Widen(*self, next: Range, full: Range, lim: i64): Range {
+		if self.Bot {
+			return next
+		}
+		if next.Bot {
+			return *self
+		}
+		mut r := next
+		if next.Lo < self.Lo {
+			if next.Lo >= -lim && -lim >= full.Lo {
+				r.Lo = -lim
+			} else {
+				r.Lo = full.Lo
+			}
+		} else {
+			r.Lo = self.Lo
+		}
+		if next.Hi > self.Hi {
+			if next.Hi <= lim && lim <= full.Hi {
+				r.Hi = lim
+			} else {
+				r.Hi = full.Hi
+			}
+		} else {
+			r.Hi = self.Hi
+		}
+		return r
+	}
+
+	// Reports whether the range is inside the other.
+	fn Within(*self, o: Range): bool {
+		if self.Bot {
+			return true
+		}
+		if o.Bot {
+			return false
+		}
+		return self.Lo >= o.Lo && self.Hi <= o.Hi
+	}
+}
+
+// Adds two bounds. hi tells which side of the interval the bounds are of.
+// The second result reports that the real sum may leave the representable range
+// (which means wrap-around for the integer types).
+fn addBound(x: i64, y: i64, hi: bool): (i64, bool) {
+	if hi {
+		if x == PosInf || y == PosInf {
+			mut other := y
+			if y == PosInf {
+				other = x
+			}
+			if other > 0 || other == PosInf {
+				return PosInf, true
+			}
+			return PosInf, false
+		}
+		s := x + y
+		if (y > 0 && s < x) || (y < 0 && s > x) {
+			return PosInf, true
+		}
+		if s == NegInf {
+			return PosInf, true
+		}
+		if s == PosInf {
+			// The exact result is the maximum of the 64-bit types: representable, it did not wrap. As the
+			// bound is the sentinel, it says "not above the maximum of the type", which is true and claims nothing finite.
+			return PosInf, false
+		}
+		return s, false
+	}
+	if x == NegInf || y == NegInf {
+		mut other := y
+		if y == NegInf {
+			other = x
+		}
+		if other < 0 || other == NegInf {
+			return NegInf, true
+		}
+		return NegInf, false
+	}
+	s := x + y
+	if (y > 0 && s < x) || (y < 0 && s > x) {
+		return NegInf, true
+	}
+	if s == PosInf {
+		return NegInf, true
+	}
+	if s == NegInf {
+		// The exact result is the minimum of the signed 64-bit type: it did not wrap (mirror of the upper bound).
+		return NegInf, false
+	}
+	return s, false
+}
+
+// Negates a bound, turning a lower bound into an upper bound and vice versa.
+fn negBound(x: i64): i64 {
+	if x == PosInf {
+		return NegInf
+	}
+	if x == NegInf {
+		return PosInf
+	}
+	return -x
+}
+
+// Reports whether the interval is inside the type range. If not, the operation which produced
+// it may wrap around.
+fn fits(r: Range, full: Range): bool {
+	if r.Bot {
+		return true
+	}
+	if r.Lo != NegInf && r.Lo < full.Lo {
+		return false
+	}
+	if r.Hi != PosInf && r.Hi > full.Hi {
+		return false
+	}
+	if r.Lo == NegInf && full.Lo != NegInf {
+		return false
+	}
+	if r.Hi == PosInf && full.Hi != PosInf {
+		return false
+	}
+	return true
+}
+
+// Result of an arithmetic transfer function.
+struct ArithResult {
+	R:    Range
+	Wrap: bool // The operation may wrap around.
+}
+
+fn finish(r: Range, wrapped: bool, full: Range): ArithResult {
+	if wrapped || !fits(r, full) {
+		return ArithResult{R: full, Wrap: true}
+	}
+	return ArithResult{R: r}
+}
+
+fn addRange(a: Range, b: Range, full: Range): ArithResult {
+	if a.Bot || b.Bot {
+		return ArithResult{R: bottom()}
+	}
+	lo, w1 := addBound(a.Lo, b.Lo, false)
+	hi, w2 := addBound(a.Hi, b.Hi, true)
+	return finish(Range{Lo: lo, Hi: hi}, w1 || w2, full)
+}
+
+fn subRange(a: Range, b: Range, full: Range): ArithResult {
+	if a.Bot || b.Bot {
+		return ArithResult{R: bottom()}
+	}
+	mut lo, w1 := addBound(a.Lo, negBound(b.Hi), false)
+	mut hi, w2 := addBound(a.Hi, negBound(b.Lo), true)
+	// The negation of a sentinel is not the opposite sentinel: for a signed 64-bit type the
+	// operand can be the minimum itself, and a - MIN is 2^63 + a, which does not fit when a >= 0
+	// (-MIN is MIN again), and -MAX is MIN+1, not MIN. A bound which comes from a sentinel
+	// is unknown: the interval is open on that side.
+	w3 := b.Lo == NegInf && a.Hi >= 0
+	if b.Lo == NegInf || b.Lo == PosInf {
+		hi = PosInf
+	}
+	if b.Hi == NegInf || b.Hi == PosInf {
+		lo = NegInf
+	}
+	return finish(Range{Lo: lo, Hi: hi}, w1 || w2 || w3, full)
+}
+
+// Multiplies two finite values. The second result reports overflow.
+fn mulFinite(x: i64, y: i64): (i64, bool) {
+	if x == 0 || y == 0 {
+		return 0, false
+	}
+	p := x * y
+	if p/y != x || (x == -1 && y == NegInf) || (y == -1 && x == NegInf) {
+		return 0, true
+	}
+	if p == PosInf || p == NegInf {
+		return 0, true
+	}
+	return p, false
+}
+
+fn mulRange(a: Range, b: Range, full: Range): ArithResult {
+	if a.Bot || b.Bot {
+		return ArithResult{R: bottom()}
+	}
+	if a.IsConst() && a.Lo == 0 || b.IsConst() && b.Lo == 0 {
+		return ArithResult{R: constRange(0)}
+	}
+	if !a.HasLo() || !a.HasHi() || !b.HasLo() || !b.HasHi() {
+		// A finite bound is not available. The range is unknown unless both operands are
+		// non-negative and the product cannot be below zero.
+		if a.Lo >= 0 && b.Lo >= 0 && fits(Range{Lo: 0, Hi: PosInf}, full) {
+			// Both operands are non-negative; the upper end is unknown and may wrap.
+			return ArithResult{R: full, Wrap: true}
+		}
+		return ArithResult{R: full, Wrap: true}
+	}
+	mut lo := PosInf
+	mut hi := NegInf
+	mut over := false
+	cands := [[a.Lo, b.Lo], [a.Lo, b.Hi], [a.Hi, b.Lo], [a.Hi, b.Hi]]
+	for _, c in cands {
+		p, o := mulFinite(c[0], c[1])
+		if o {
+			over = true
+			continue
+		}
+		if p < lo {
+			lo = p
+		}
+		if p > hi {
+			hi = p
+		}
+	}
+	if over {
+		return ArithResult{R: full, Wrap: true}
+	}
+	return finish(Range{Lo: lo, Hi: hi}, false, full)
+}
+
+// Quotient. Division by a possibly zero divisor never wraps (it panics), so
+// it is handled like the non-zero case, but only the common non-negative case is
+// modelled precisely.
+fn divRange(a: Range, b: Range, full: Range): Range {
+	if a.Bot || b.Bot {
+		return bottom()
+	}
+	if a.Lo >= 0 && b.Lo >= 1 {
+		mut lo := i64(0)
+		if b.HasHi() {
+			lo = a.Lo / b.Hi
+		}
+		mut hi := PosInf
+		if a.HasHi() {
+			hi = a.Hi / b.Lo
+		}
+		return Range{Lo: lo, Hi: hi}
+	}
+	return full
+}
+
+fn remRange(a: Range, b: Range, full: Range): Range {
+	if a.Bot || b.Bot {
+		return bottom()
+	}
+	if b.Lo >= 1 {
+		mut m := PosInf
+		if b.HasHi() {
+			m = b.Hi - 1
+		}
+		if a.Lo >= 0 {
+			mut hi := m
+			if a.Hi < hi {
+				hi = a.Hi
+			}
+			return Range{Lo: 0, Hi: hi}
+		}
+		if m != PosInf {
+			// The result has the sign of the dividend, and its magnitude is below the divisor
+			// and not above the dividend: -1 % 1 is 0, not -1.
+			mut lo := -m
+			if a.HasLo() && a.Lo > lo {
+				lo = a.Lo
+			}
+			if lo > 0 {
+				lo = 0
+			}
+			mut hi := m
+			if a.Hi < hi {
+				hi = a.Hi
+			}
+			if hi < 0 {
+				hi = 0
+			}
+			return Range{Lo: lo, Hi: hi}
+		}
+	}
+	return full
+}
+
+fn andRange(a: Range, b: Range, full: Range): Range {
+	if a.Bot || b.Bot {
+		return bottom()
+	}
+	if a.Lo >= 0 && b.Lo >= 0 {
+		mut hi := a.Hi
+		if b.Hi < hi {
+			hi = b.Hi
+		}
+		return Range{Lo: 0, Hi: hi}
+	}
+	if a.Lo >= 0 {
+		return Range{Lo: 0, Hi: a.Hi}
+	}
+	if b.Lo >= 0 {
+		return Range{Lo: 0, Hi: b.Hi}
+	}
+	return full
+}
+
+// Smallest 2^k - 1 which is not below x. x must be non-negative and finite.
+fn maskOf(x: i64): i64 {
+	mut m := i64(0)
+	for m < x {
+		m = (m << 1) | 1
+		if m == PosInf {
+			break
+		}
+	}
+	return m
+}
+
+fn orXorRange(a: Range, b: Range, full: Range): Range {
+	if a.Bot || b.Bot {
+		return bottom()
+	}
+	if a.Lo >= 0 && b.Lo >= 0 && a.HasHi() && b.HasHi() {
+		mut m := a.Hi
+		if b.Hi > m {
+			m = b.Hi
+		}
+		return Range{Lo: 0, Hi: maskOf(m)}.Meet(full)
+	}
+	return full
+}
+
+fn shlRange(a: Range, b: Range, full: Range): ArithResult {
+	if a.Bot || b.Bot {
+		return ArithResult{R: bottom()}
+	}
+	if b.IsConst() && b.Lo >= 0 && b.Lo < 62 && a.Lo >= 0 && a.HasHi() {
+		if a.Hi <= (PosInf>>u64(b.Lo))-1 {
+			r := Range{Lo: a.Lo << u64(b.Lo), Hi: a.Hi << u64(b.Lo)}
+			return finish(r, false, full)
+		}
+	}
+	return ArithResult{R: full, Wrap: true}
+}
+
+// Right shift. Jule defines the shift by a count which is not below the width of the type as 0,
+// also for a negative operand (the arithmetic shift would give -1): the width is needed to
+// know when the count of a constant shift is that large.
+fn shrRange(a: Range, b: Range, full: Range, bits: int): Range {
+	if a.Bot || b.Bot {
+		return bottom()
+	}
+	if b.IsConst() && b.Lo >= 0 && b.Lo < 63 {
+		if bits > 0 && b.Lo >= i64(bits) {
+			return constRange(0)
+		}
+		mut lo := a.Lo
+		if a.HasLo() {
+			lo = a.Lo >> u64(b.Lo)
+		}
+		mut hi := a.Hi
+		if a.HasHi() {
+			hi = a.Hi >> u64(b.Lo)
+		}
+		return Range{Lo: lo, Hi: hi}
+	}
+	if a.Lo >= 0 {
+		return Range{Lo: 0, Hi: a.Hi}
+	}
+	return full
+}
+
+// Relations used by the refinement (pi) values: "x REL other + offset".
+const (
+	RelLT: i64 = 1
+	RelLE: i64 = 2
+	RelGT: i64 = 3
+	RelGE: i64 = 4
+	RelEQ: i64 = 5
+	RelNE: i64 = 6
+)
+
+// Returns the relation which holds between the operands when the relation rel does NOT hold.
+fn negateRel(rel: i64): i64 {
+	match rel {
+	| RelLT:
+		return RelGE
+	| RelLE:
+		return RelGT
+	| RelGT:
+		return RelLE
+	| RelGE:
+		return RelLT
+	| RelEQ:
+		return RelNE
+	|:
+		return RelEQ
+	}
+}
+
+// Returns the relation of "b REL' a" for the relation "a REL b".
+fn swapRel(rel: i64): i64 {
+	match rel {
+	| RelLT:
+		return RelGT
+	| RelLE:
+		return RelGE
+	| RelGT:
+		return RelLT
+	| RelGE:
+		return RelLE
+	|:
+		return rel
+	}
+}
+
+// Refines the range x with the knowledge "x REL o + off".
+//
+// sg64 tells that the compared value o has a signed 64-bit type: its sentinels are then real values (the
+// maximum and the minimum), so "x < o" is "x <= MAX-1" even if nothing else is known about o.
+fn refineRange(x: Range, rel: i64, o: Range, off: i64, sg64: bool): Range {
+	if x.Bot || o.Bot {
+		return bottom()
+	}
+	mut r := x
+	match rel {
+	| RelLT | RelLE:
+		if o.HasHi() {
+			mut d := off
+			if rel == RelLT {
+				d, _ = addBound(d, -1, true)
+			}
+			b, w := addBound(o.Hi, d, true)
+			if !w && b != PosInf {
+				r = r.Meet(Range{Lo: NegInf, Hi: b})
+			}
+		} else if sg64 && !o.Bot {
+			// o <= MAX: x <= MAX + d, finite only if d < 0 (a bound equal to the sentinel claims nothing).
+			mut d := off
+			if rel == RelLT && d > NegInf+1 {
+				d--
+			} else if rel == RelLT {
+				d = NegInf
+			}
+			if d < 0 && d != NegInf && d > -(1<<60) {
+				r = r.Meet(Range{Lo: NegInf, Hi: PosInf + d})
+			}
+		}
+	| RelGT | RelGE:
+		if o.HasLo() {
+			mut d := off
+			if rel == RelGT {
+				d, _ = addBound(d, 1, false)
+			}
+			b, w := addBound(o.Lo, d, false)
+			if !w && b != NegInf {
+				r = r.Meet(Range{Lo: b, Hi: PosInf})
+			}
+		} else if sg64 && !o.Bot {
+			// o >= MIN: x >= MIN + d, finite only if d > 0.
+			mut d := off
+			if rel == RelGT && d < PosInf-1 {
+				d++
+			} else if rel == RelGT {
+				d = PosInf
+			}
+			if d > 0 && d != PosInf && d < (1<<60) {
+				r = r.Meet(Range{Lo: NegInf + d, Hi: PosInf})
+			}
+		}
+	| RelEQ:
+		lo, w1 := addBound(o.Lo, off, false)
+		hi, w2 := addBound(o.Hi, off, true)
+		if !w1 && !w2 {
+			r = r.Meet(Range{Lo: lo, Hi: hi})
+		}
+	| RelNE:
+		if o.IsConst() {
+			c, w := addBound(o.Lo, off, true)
+			if !w && c != PosInf && c != NegInf {
+				if r.HasLo() && r.Lo == c && r.Lo != PosInf {
+					r.Lo = c + 1
+				}
+				if r.HasHi() && r.Hi == c {
+					r.Hi = c - 1
+				}
+				if r.Lo > r.Hi {
+					return bottom()
+				}
+			}
+		}
+	}
+	return r
+}

@@ -2,296 +2,48 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
-use "julec/env"
 use "julec/obj"
 use "julec/obj/cst"
 use "julec/obj/meta"
 use "std/comptime"
-use "std/jule/ast"
 use "std/jule/constant"
 use "std/jule/sema"
 use "std/jule/token"
-use "std/jule/types"
-use "std/math/bits"
-use "std/strings"
 
 // Expression optimizer that applies target-independent optimizations.
 struct exprOptimizer {
 	mut model:     &sema::Expr
-	mut data:      &data // Should be non-nil guaranteed.
 	mut inspector: &obj::ExprInspector
 	mut scopeOpt:  &scopeOptimizer
 }
 
 impl exprOptimizer {
 	fn optimize(mut &model: *sema::Expr) {
-		exprOptimizer.optimizeValue(model, emptyData, nil)
+		exprOptimizer.optimizeValue(model, nil)
 	}
 
-	fn new(mut &model: *sema::Expr, mut d: &data, mut s: &scopeOptimizer): &exprOptimizer {
+	fn new(mut &model: *sema::Expr, mut s: &scopeOptimizer): &exprOptimizer {
 		return &exprOptimizer{
 			model:     unsafe { (&sema::Expr)(model) },
-			data:      d,
 			inspector: obj::ExprInspector.New(),
 			scopeOpt:  s,
 		}
 	}
 
-	fn optimizeValue(mut &model: *sema::Expr, mut d: &data, mut s: &scopeOptimizer) {
+	fn optimizeValue(mut &model: *sema::Expr, mut s: &scopeOptimizer) {
 		// Do optimizatitons if any enabled.
 		if exprEnabled {
-			mut exop := exprOptimizer.new(model, d, s)
+			mut exop := exprOptimizer.new(model, s)
 			exop.do()
 		}
 	}
 
-	// Like the optimizeData method, but any conditional expression
-	// (such as x != nil) will be considered as optimization informative data.
-	// Designed for conditional structures like if or match statements.
-	fn optimizeConditionalValue(mut &model: *sema::Expr, mut d: &data, mut s: &scopeOptimizer) {
-		// Do optimizatitons if any enabled.
-		if !exprEnabled {
-			return
-		}
-		mut exop := exprOptimizer.new(model, d, s)
-		match type *model {
-		| &sema::BinaryExpr:
-			// Binary expression model.
-			// It should be handled in separate optimization routine.
-			break
-		|:
-			// Normal expressions. Not binary, such as "test(*x)".
-			// This expression is will be executed eventually.
-			// Therefore, use ordinary optimization routine.
-			exop.do()
-			return
-		}
-
-		// check is a flag to determine binary expression can check for conditional analysis.
-		mut check := true
-		mut _check := unsafe { (&bool)(&check) } // reference for the check variable used from closure
-
-		exop.inspector.Inspect(&(*exop.model), fn|mut m| {
-			if *_check {
-				mut binary, _ := (*m).(&sema::BinaryExpr)
-				if binary != nil {
-					// Do not continue to checking. Binary expression is using || operator.
-					// So we can't know whether operands are guaranteed to be executed.
-					// For example:
-					//
-					//	if x != nil || y != nil { ... }
-					//
-					//	In the example code above, we can't know which operand is not nil.
-					//
-					// It also requires all binary expressions should be &&.
-					// Because the first node is the root binary expression.
-					// And by the HIR production, the || operator cames first than && operator.
-					// So it breaks if binary expression is not uses only the && operator.
-					*_check = binary.Op.ID != token::LOR
-					if *_check {
-						exop.checkBinaryForBoundary(binary)
-						exop.checkBinaryForNil(binary)
-					}
-				}
-			}
-			exop.inspectStep(m)
-		})
-	}
-
-	fn castingPrim(*self, mut m: &sema::CastingExpr, prim: &sema::Prim) {
-		if prim.IsString() {
-			mut slice := m.Expr.Type.Slice()
-			if slice == nil {
-				return
-			}
-			prim2 := slice.Value.Prim()
-			if prim2 == nil {
-				return
-			}
-			if !prim2.IsU8() && prim2.IsI32() {
-				return
-			}
-			lit, ok := m.Expr.Model.(&sema::SliceExpr)
-			if !ok {
-				return
-			}
-			if !valuesAreConstant(lit.Elems) {
-				return
-			}
-			// Expression is: `string([]byte)` or `string([]rune)`,
-			//                 where all slice values are constant.
-			let mut sb: strings::Builder
-			for _, v in lit.Elems {
-				r := v.Constant.AsI64()
-				sb.WriteRune(rune(r))!
-			}
-			mut c := constant::NewString(sb.String())
-			*self.model = c
-			return
-		}
-	}
-
-	fn castingSlice(*self, mut m: &sema::CastingExpr, mut slice: &sema::Slice) {
-		mut prim := slice.Value.Prim()
-		if prim == nil {
-			return
-		}
-		if !prim.IsU8() && !prim.IsI32() {
-			return
-		}
-		prim2 := m.Expr.Type.Prim()
-		if prim2 == nil {
-			return
-		}
-		if !prim2.IsString() {
-			return
-		}
-		if !m.Expr.IsConst() {
-			return
-		}
-		// Expression is: `[]byte(string)` or `[]rune(string)`,
-		//                 where string is constant.
-		mut v := new(sema::SliceExpr)
-		v.ElemType = slice.Value
-		s := m.Expr.Constant.ReadString()
-		match {
-		| prim.IsU8():
-			mut i := 0
-			for i < len(s); i++ {
-				mut c := constant::NewI64(i64(s[i]))
-				c.Kind = types::U8
-				v.Elems = append(v.Elems, &sema::Value{
-					Type:     slice.Value,
-					Constant: c,
-					Model:    c,
-				})
-			}
-		| prim.IsI32():
-			for _, r in s {
-				mut c := constant::NewI64(i64(r))
-				c.Kind = types::U8
-				v.Elems = append(v.Elems, &sema::Value{
-					Type:     slice.Value,
-					Constant: c,
-					Model:    c,
-				})
-			}
-		}
-	}
-
-	fn casting(*self, mut m: &sema::CastingExpr) {
-		if !String {
-			return
-		}
-		prim := m.Type.Prim()
-		if prim != nil {
-			self.castingPrim(m, prim)
-			return
-		}
-		mut slice := m.Type.Slice()
-		if slice != nil {
-			self.castingSlice(m, slice)
-			return
-		}
-	}
-
-	fn selfCmpCond(*self, mut m: &sema::BinaryExpr): bool {
-		if m.Left.Type.Prim() != nil && types::IsFloat(m.Left.Type.Prim().Kind) {
-			// Do not apply this optimization for flota data types.
-			// It prevents tricks such as NaN conditions (x != x).
-			return false
-		}
-		if !obj::EqualModels(m.Left.Model, m.Right.Model) {
-			return false
-		}
-		match m.Op.ID {
-		| token::EQL
-		| token::LEQ
-		| token::GEQ:
-			// Operators used with itself: ==, <=, >=.
-			// Evaluation will be always true.
-			*self.model = constant::NewBool(true)
-			return true
-		| token::NEQ
-		| token::LSS
-		| token::GTR:
-			// Operators used with itself: !=, <, >.
-			// Evaluation will be always false.
-			*self.model = constant::NewBool(false)
-			return true
-		|:
-			return false
-		}
-	}
-
-	fn boolCond(*self, mut m: &sema::BinaryExpr): bool {
-		lp := m.Left.Type.Prim()
-		if lp == nil || !lp.IsBool() {
-			return false
-		}
-		match type m.Left.Model {
-		| &constant::Const:
-			// Equality comparison, swap operation is safe and will not change
-			// the behavior of the program.
-			m.Left, m.Right = m.Right, m.Left
-		|:
-			match type m.Right.Model {
-			| &constant::Const:
-				break
-			|:
-				return false
-			}
-		}
-		mut c := m.Right.Model.(&constant::Const)
-		match m.Op.ID {
-		| token::LAND:
-			if c.ReadBool() {
-				// Use left operand as model directly.
-				// Logical and with constant true expression is always will be true.
-				// The non-constant left operand should be true,
-				// this is the only important thing. So eliminate constant true.
-				*self.model = m.Left.Model
-			} else {
-				// Logical and with constant false expression.
-				// Binary expression is always will be false.
-				c.SetBool(false)
-				*self.model = c
-			}
-			return true
-		| token::LOR:
-			if c.ReadBool() {
-				// Logical or with constant true expression.
-				// Binary expression is always will be true.
-				c.SetBool(true)
-				*self.model = c
-			} else {
-				// Use left operand as model directly.
-				// Logical or with constant false expression is always will be false.
-				// The non-constant left operand should be true,
-				// this is the only important thing. So eliminate constant false.
-				*self.model = m.Left.Model
-			}
-			return true
-		|:
-		}
-		return false
-	}
-
-	fn arrayCond(*self, mut m: &sema::BinaryExpr): bool {
-		mut arr := m.Left.Type.Array()
-		if arr == nil || arr.N != 0 {
-			return false
-		}
-		// type of the right operand should be the same array type with the left operand
-		// there is no element to compare, so simplify expression to "true" expression
-		// because arrays have same types and size with no element, this always results as "true"
-		*self.model = constant::NewBool(true)
-		return true
-	}
-
-	// Optimizes string conversions if possible.
-	// It may apply optimizations with unsafe behaviors.
-	// So make sure this optimizations are always safe for the scope.
+	// Replaces the string([]byte) conversion operand with a view of the bytes,
+	// which avoids the copy of the bytes.
+	//
+	// A view observes later changes of the bytes, the copy does not. So this must be
+	// used only if nothing can change the bytes between the evaluation of the
+	// operand and the use of the operand. See the viewConvs method.
 	fn stringConv(*self, mut m: &sema::OperandExpr) {
 		p := m.Type.Prim()
 		if p == nil || !p.IsString() {
@@ -399,345 +151,30 @@ impl exprOptimizer {
 			return false
 		}
 
-		mut model := new(cst::StringConcatExpr)
-		let mut step: fn(mut m: sema::Expr)
-		// Point to the step variable in the closure. Otherwise it will be copied,
-		// so the step function remains as nil, which is causes nil dereferencing.
-		&_step := &step
-		step = fn|mut m| {
-			match type m {
-			| &sema::BinaryExpr:
-				// First, handle the left operand.
-				// Parts should be in same addition order of the source code.
-				// By operator precedence and HIR production,
-				// the first node of the HIR is always the last binary expression.
-				// For example:
-				//	|
-				//	| _ = "foo" + x + "bar" + "baz"
-				//	|                       ^
-				//	In the expression above, the first binary expression node will be pointed one.
-				//	So handle `"foo" + x + "bar"` expression first, then the right operand `+ "baz"`.
-				//	So, recursively handle the left binary expression operands,
-				//	and push the expression models by left-to-right order.
-				mut binary := m.(&sema::BinaryExpr)
-				unsafe {
-					// Apply common optimizations for each binary expression.
-					self.binaryStringCommon(binary)
+		// Collect the operands by left-to-right order, the order of the evaluation.
+		// By operator precedence and HIR production,
+		// the first node of the HIR is always the last binary expression.
+		// For example:
+		//	|
+		//	| _ = "foo" + x + "bar" + "baz"
+		//	|                       ^
+		//	In the expression above, the first binary expression node will be pointed one.
+		//	So collect the operands of `"foo" + x + "bar"` first, then the right operand `+ "baz"`.
+		mut ops := make([]&sema::OperandExpr, 0, 4)
+		collectConcatOperands(m.Left, &ops)
+		collectConcatOperands(m.Right, &ops)
 
-					(*_step)(binary.Left.Model)
-					(*_step)(binary.Right.Model)
-				}
-			|:
-				model.Parts = append(model.Parts, m)
-			}
+		// The concatenation allocates a new string and copies the operands,
+		// so the views of bytes will not escape into the result.
+		self.viewConvs(ops)
+
+		mut model := new(cst::StringConcatExpr)
+		for (_, mut op) in ops {
+			model.Parts = append(model.Parts, op.Model)
 		}
-		// Start handling from the last binary expression m.
-		// See documentation of the step function about binary expressions.
-		step(m)
 
 		mut anyModel := any(model)
 		*self.model = unsafe { *(*sema::Expr)(&anyModel) }
-		return true
-	}
-
-	fn tryNeutralElement1(*self, mut m: &sema::BinaryExpr, mut c: &constant::Const, mut nc: &sema::OperandExpr): bool {
-		if c.IsString() { // Constant is string, check for string optimizations.
-			if !String {
-				return false
-			}
-			if c.ReadString() == "" && m.Op.ID == token::ADD {
-				// Concatenation with empty string, use the non-constant operand's model.
-				*self.model = nc.Model
-				return true
-			}
-			return false
-		}
-
-		// Following algorithms are designed for zero-constant math operations.
-		// So make required conditions are guaranteed.
-		if !Math || c.AsCmplx128() != 0 {
-			return false
-		}
-		match m.Op.ID {
-		| token::SHL
-		| token::SHR:
-			// If the constant expression is shifter, use the right operand's model.
-			if nc == m.Left {
-				*self.model = nc.Model
-				return true
-			}
-			// If the shifter expression is non-constant, shifted value is constant-zero.
-			// Use zero-constant directly.
-			*self.model = c
-			return true
-		| token::MUL:
-			if types::IsFloat(nc.Type.Prim().Kind) {
-				// If type is float, do not apply this optimization.
-				// Because multiplication with zero is not equals to zero always.
-				// For example, 0*NaN != 0.
-				break
-			}
-			c.SetI64(0)
-			*self.model = c
-			return true
-		| token::ADD
-		| token::SUB:
-			*self.model = nc.Model
-			return true
-		}
-		return false
-	}
-
-	// Tries optimize binary expression for neutral elements.
-	// Specialized in math optimizations.
-	fn tryNeutralElement(*self, mut m: &sema::BinaryExpr): bool {
-		// For neutral element optimization, one of the operands should be constant.
-		mut c, mut constant := m.Left.Model.(&constant::Const)
-		if constant {
-			return self.tryNeutralElement1(m, c, m.Right)
-		}
-		c, constant = m.Right.Model.(&constant::Const)
-		if constant {
-			return self.tryNeutralElement1(m, c, m.Left)
-		}
-		return false
-	}
-
-	fn checkBinaryForBoundary(*self, mut m: &sema::BinaryExpr) {
-		if self.data.boundary == nil {
-			return
-		}
-		mut blc, _ := m.Left.Model.(&sema::BuiltinLenCallExpr)
-		if blc != nil {
-			if !isBoundaryValidType(blc.Expr.Type) {
-				return
-			}
-			if m.Op.ID != token::GTR && m.Op.ID != token::EQL {
-				return
-			}
-			// len(x) > y, len(x) == y (constant)
-			// Max guaranteed size of x is y.
-			if m.Op.ID == token::EQL {
-				mut rc, constant := m.Right.Model.(&constant::Const)
-				if constant {
-					mut c := new(constant::Const, *rc) // Do not mutate binary operand.
-					c.SUB(*constant::NewI64(1))
-					self.data.boundary.pushVar(getBoundaryVar(blc.Expr.Model), c)
-				}
-				return
-			}
-			self.data.boundary.pushVar(getBoundaryVar(blc.Expr.Model), m.Right.Model)
-			return
-		}
-		blc, _ = m.Right.Model.(&sema::BuiltinLenCallExpr)
-		if blc != nil {
-			if !isBoundaryValidType(blc.Expr.Type) {
-				return
-			}
-			if m.Op.ID != token::LSS && m.Op.ID != token::EQL {
-				return
-			}
-			// y < len(x), y (constant) == len(x)
-			// Max guaranteed size of x is y.
-			if m.Op.ID == token::EQL {
-				mut lc, constant := m.Left.Model.(&constant::Const)
-				if constant {
-					mut c := new(constant::Const, *lc) // Do not mutate binary operand.
-					c.SUB(*constant::NewI64(1))
-					self.data.boundary.pushVar(getBoundaryVar(blc.Expr.Model), c)
-				}
-				return
-			}
-			self.data.boundary.pushVar(getBoundaryVar(blc.Expr.Model), m.Left.Model)
-			return
-		}
-	}
-
-	fn checkBinaryForNil(*self, mut m: &sema::BinaryExpr) {
-		if self.data.nils == nil {
-			return
-		}
-		mut var := getNilVar(m.Left.Model)
-		if var != invalidNil {
-			if !isNilValidType(m.Left.Type) {
-				return
-			}
-			_, constant := m.Right.Model.(&constant::Const)
-			if constant {
-				// No need to check whether constant variable is nil.
-				// It only can be nil.
-				self.data.nils.pushVar(var, m.Op.ID == token::NEQ)
-			}
-			return
-		}
-		var = getNilVar(m.Right.Model)
-		if var != invalidNil {
-			if !isNilValidType(m.Right.Type) {
-				return
-			}
-			_, constant := m.Left.Model.(&constant::Const)
-			if constant {
-				// No need to check whether constant variable is nil.
-				// It only can be nil.
-				self.data.nils.pushVar(var, m.Op.ID == token::NEQ)
-			}
-			return
-		}
-	}
-
-	// Applies optimization for binary shiftings.
-	// This method assumes the right operand is constant.
-	fn shift(*self, mut m: &sema::BinaryExpr) {
-		// semantic analyzer guarantees right operator is unsigned if constant
-		z := types::BitSizeOf(m.Left.Type.Prim().Kind)
-		s := m.Right.Model.(&constant::Const).AsU64()
-		if s >= u64(z) {
-			// shifting greater than bitsize of the left operand
-			// discard all bits, result always equals to zero
-			*self.model = constant::NewU64(0)
-			return
-		}
-		// Set model to unsafe binary.
-		// Value is not overflows the bitsize of the type.
-		// So we can remove runtime cost of shifter checking.
-		mut model := any(&cst::UnsafeBinaryExpr{Node: m})
-		*self.model = unsafe { *(*sema::Expr)(&model) }
-	}
-
-	// Tries to optimize binary expression with --opt-math optimization flag.
-	// Assumes the math optimizations are enabled.
-	// Reports whether optimization applied.
-	fn binaryMath(*self, mut m: &sema::BinaryExpr): (applied: bool) {
-		// Break optimizations if types are not primitive.
-		// No need for checking whether types are arithmetic,
-		// because relevant operators are only available for arithmetic primitives.
-		lp := m.Left.Type.Prim()
-		if lp == nil {
-			return false
-		}
-		rp := m.Right.Type.Prim()
-		if rp == nil {
-			return false
-		}
-
-		match m.Op.ID {
-		| token::ADD:
-			// If type is integer and expressions is like "x+x", then we can simplify to "x<<1" which is faster.
-			// Floating-point types is exceptional because we cannot predict the result because of NaN or similar values.
-			// Also floating-point types are not supports bit shifting operators.
-			if !types::IsInt(lp.Kind) || !obj::EqualModels(m.Left.Model, m.Right.Model) {
-				break
-			}
-			m.Op = new(token::Token, *m.Op)
-			m.Op.ID = token::SHL
-			m.Op.Kind = "<<"
-			m.Right.Model = constant::NewU64(1)
-			// Set model to unsafe expression model. Because it is safe.
-			// We can remove runtime cost of shifter checking.
-			mut model := any(&cst::UnsafeBinaryExpr{Node: m})
-			*self.model = unsafe { *(*sema::Expr)(&model) }
-			return true
-		| token::SUB:
-			// If type is integer and expressions is like "x-x", then we can simplify to "0" which is cheaper.
-			// Floating-point types is exceptional because we cannot predict the result because of NaN or similar values.
-			if !types::IsInt(lp.Kind) || !obj::EqualModels(m.Left.Model, m.Right.Model) {
-				break
-			}
-			mut c := constant::NewU64(0)
-			c.Kind = lp.Kind
-			*self.model = c
-			return true
-		| token::AND:
-			// Optimize x&0 and 0&x computations to 0.
-			mut c, mut ok := m.Right.Model.(&constant::Const)
-			if ok {
-				s := c.AsF64()
-				if s == 0 {
-					c = constant::NewI64(0)
-					c.Kind = lp.Kind
-					*self.model = c
-					return true
-				}
-			}
-			c, ok = m.Left.Model.(&constant::Const)
-			if ok {
-				s := c.AsF64()
-				if s == 0 {
-					c = constant::NewI64(0)
-					c.Kind = rp.Kind
-					*self.model = c
-					return true
-				}
-			}
-			return false
-		| token::OR | token::XOR:
-			// Optimize x^0 and 0^x computations to x.
-			mut c, mut ok := m.Right.Model.(&constant::Const)
-			if ok {
-				s := c.AsF64()
-				if s == 0 {
-					*self.model = m.Left.Model
-					return true
-				}
-			}
-			c, ok = m.Left.Model.(&constant::Const)
-			if ok {
-				s := c.AsF64()
-				if s == 0 {
-					*self.model = m.Right.Model
-					return true
-				}
-			}
-			return false
-		}
-
-		// Check whether the right operand is constant for safety.
-		// The following algorithms assumes the right operand is constant.
-		match type m.Right.Model {
-		| &constant::Const:
-			break
-		|:
-			return false
-		}
-
-		match m.Op.ID {
-		| token::MUL:
-			if types::IsInt(lp.Kind) && types::IsUnsigInt(rp.Kind) {
-				ok, x := checkForBitShiftOpt(m.Left, m.Right)
-				if ok {
-					m.Op = new(token::Token, *m.Op)
-					m.Op.ID = token::SHL
-					m.Op.Kind = "<<"
-					mut c := m.Right.Model.(&constant::Const)
-					c.SetU64(x)
-					self.shift(m) // We should try to optimize new optimized shifting expression.
-					return true
-				}
-			}
-		| token::REM:
-			if types::IsUnsigInt(lp.Kind) {
-				mut c := m.Right.Model.(&constant::Const)
-				if c.AsF64() == 0b10 {
-					m.Op = new(token::Token, *m.Op)
-					m.Op.ID = token::AND
-					m.Op.Kind = "&"
-					c.SetI64(1)
-					// No need to set model as UnsafeBinaryExpr,
-					// bitwise and is not checked at runtime, so it is optimize enough.
-					return true
-				}
-			}
-		| token::SHL | token::SHR:
-			self.shift(m)
-			return true
-		|:
-			// Eliminate unsupported operators.
-			return false
-		}
-		// Update model as UnsafeBinaryExpr because it is safe, comptime checked.
-		// There is no risk like zero-division.
-		mut model := any(&cst::UnsafeBinaryExpr{Node: m})
-		*self.model = unsafe { *(*sema::Expr)(&model) }
 		return true
 	}
 
@@ -749,79 +186,37 @@ impl exprOptimizer {
 	}
 
 	fn binary(*self, mut m: &sema::BinaryExpr) {
-		if String {
-			self.binaryStringCommon(m)
-			match {
-			| self.stringCond(m)
-			| self.stringConcat(m):
-				goto end
+		if !String {
+			return
+		}
+		match {
+		| self.stringConcat(m):
+			return
+		| m.Op.ID == token::ADD:
+			// Two-operand concatenation is left as is. The runtime concatenation
+			// may return one of the operands when the other one is empty,
+			// so a view of bytes as operand would escape into the result.
+			return
+		}
+		// Comparison operators.
+		mut ops := [m.Left, m.Right]
+		self.viewConvs(ops)
+		self.stringCond(m)
+	}
+
+	// Applies the stringConv method to the operands which are evaluated in the given order.
+	// An operand is converted only if every operand that is evaluated after it is
+	// a constant or a variable, so the bytes cannot change before the use of the view.
+	fn viewConvs(*self, mut ops: []&sema::OperandExpr) {
+		mut i := len(ops) - 1
+		for i >= 0; i-- {
+			simple := isSimpleOperand(ops[i])
+			self.stringConv(ops[i])
+			if !simple {
+				// Operands before this operand are evaluated before it, the evaluation of
+				// this operand may change the bytes. Do not convert them.
+				return
 			}
-		}
-		if Array && self.arrayCond(m) {
-			goto end
-		}
-		if Cond {
-			match {
-			| self.boolCond(m)
-			| self.selfCmpCond(m):
-				goto end
-			}
-		}
-		if self.tryNeutralElement(m) {
-			goto end
-		}
-		if Math && self.binaryMath(m) {
-			goto end
-		}
-
-	end:
-		if m.Op.ID == token::LOR {
-			// Binary expression uses the || operator.
-			// We should ignore optimization information updates.
-			// Because we can't whether they are really informative.
-			// For example:
-			//
-			//	x := (&int)(nil)
-			//	y := (&int)(nil)
-			//	if x != nil || *y == 20 {
-			//		println(*y)
-			//	}
-			//
-			//	In the example code above, we can't assume |y| is dereferenced, so checked.
-			//	Optimization analysis will update the optimization data. So,
-			//	if we don't use immutable checkpoint copy, the optimizer will
-			//	optimize |*y| expression of the println call, which is dangerous.
-			//	Therefore we have to handle data for operands.
-			//	To achieve that, get immutable checkpoint, optimize operands,
-			//	then load data to checkpoint copy.
-			//
-			// There is another issue. Internal data usage should be allowed.
-			// For example:
-			//
-			//	if x != nil || foo(*y, *y)
-			//
-			//	In the example code above, if the function |foo| called,
-			//	we know the |y| dereferenced twice. So, able to optimize the
-			//	second dereferencing. It should be allowed. So, the checkpoint
-			//	will help for that also. We can use data for the internal optimizations,
-			//	then ignore the optimization updates and restore to the checkpoint.
-			mut checkpoint := data{}
-			checkpoint.loadCheckpoint(self.data.getCheckpoint())
-
-			unsafe { self.inspector.InspectStep(&m.Left.Model) }
-			// Load from hard copy checkpoint of checkpoint data here.
-			// Because soft checkpoint loading uses direct data.
-			// So if data mutated, checkpoint will be mutated also.
-			// We may lost the checkpoint data, therefore use hard-copy.
-			self.data.loadCheckpoint(checkpoint.getCheckpoint())
-
-			unsafe { self.inspector.InspectStep(&m.Right.Model) }
-			// There is no risk for checkpoint data mutation. Do soft load.
-			self.data.loadCheckpoint(checkpoint.getMutCheckpoint())
-
-			// Children are optimized. Now, we can skip children of binary expression.
-			// Avoid duplicated analysis.
-			self.inspector.SkipChild = true
 		}
 	}
 
@@ -841,88 +236,24 @@ impl exprOptimizer {
 				}
 				return
 			}
-			if Access && self.data.nils != nil && isNilValidType(m.Expr.Type) {
-				var := getNilVar(m.Expr.Model)
-				if self.data.nils.isSafe(var) {
-					mut model := any(&cst::UnsafeDerefExpr{Base: m})
-					*self.model = unsafe { *(*sema::Expr)(&model) }
-				} else {
-					// Now this variable is safe until it mutated.
-					self.data.nils.pushVar(var, true)
-				}
+			// The nil check of the smart pointer dereference is removed only if the nil check
+			// analysis proved the operand to be non-nil on every execution.
+			if Access && nilAnalyzer != nil && nilAnalyzer.IsSafe(m) {
+				mut model := any(&cst::UnsafeDerefExpr{Base: m})
+				*self.model = unsafe { *(*sema::Expr)(&model) }
 			}
 		}
 	}
 
-	fn structureLit(*self, mut m: &sema::StructLitExpr) {
-		for (_, mut arg) in m.Args {
-			if self.data.boundary != nil {
-				if isBoundaryRiskyType(arg.Expr.Type) {
-					possibleBoundaryRemove(self.data.boundary, arg.Expr.Model)
-				}
-			}
-			if self.data.nils != nil {
-				possibleNilRemove(self.data.nils, arg.Expr.Model)
-			}
-			if self.data.dynamic != nil {
-				possibleDynamicRemove(self.data.dynamic, arg.Expr.Model)
-			}
-		}
-	}
-
-	fn typeAssertion(*self, mut m: &sema::TypeAssertionExpr) {
-		valid := isDynamicValidType(m.Expr.Type)
-		var := getDynamicVar(m.Expr.Model)
-		if valid && self.data.dynamic != nil && self.data.dynamic.isFits(var, m.Type) {
-			mut model := any(&cst::UnsafeTypeAssertionExpr{Base: m})
-			*self.model = unsafe { *(*sema::Expr)(&model) }
-			self.inspector.SkipChild = true
-			return
-		}
-		if self.data.dynamic != nil && valid {
-			self.data.dynamic.pushVar(var, m.Type)
-		}
-	}
-
-	fn args(*self, mut params: []&sema::ParamIns, mut args: []sema::Expr) {
-		for (i, mut arg) in args {
-			if i >= len(params) {
-				continue
-			}
-			mut p := params[i]
-			const requiredMask = ast::F_MUTABLE | ast::F_REFERENCE
-			if p.Decl.AST.Flags&requiredMask == requiredMask {
-				if self.data.boundary != nil {
-					if isBoundaryRiskyType(p.Type) {
-						possibleBoundaryRemove(self.data.boundary, arg)
-					}
-				}
-				if self.data.nils != nil {
-					possibleNilRemove(self.data.nils, arg)
-				}
-				if self.data.dynamic != nil {
-					possibleDynamicRemove(self.data.dynamic, arg)
-				}
-			}
-		}
-	}
-
-	// Tries to optimize scope.
-	// If the |child| true and |self.scopeOpt| is not nil, calls the optimizeChildHard().
-	// Otherwise optimizes the scope with immutable copy of the data if exist.
+	// Optimizes the scope.
+	// If the |child| true and |self.scopeOpt| is not nil, calls the optimizeChild().
+	// Otherwise optimizes the scope with a fresh scope optimizer.
 	fn scope(*self, mut owner: &sema::FuncIns, mut s: &sema::Scope, child: bool) {
 		if child && self.scopeOpt != nil {
-			self.scopeOpt.optimizeChildHard(s)
+			self.scopeOpt.optimizeChild(s)
 			return
 		}
 		mut scopt := scopeOptimizer.new(owner, s)
-		if self.data != nil {
-			// If data exist, use it as immutable copy.
-			// Because this scope is not child.
-			// So, assume the child is not affect the parent.
-			scopt.data = new(data)
-			scopt.data.loadCheckpoint(self.data.getCheckpoint())
-		}
 		scopt.optimize()
 	}
 
@@ -1028,7 +359,6 @@ impl exprOptimizer {
 	}
 
 	fn funcCall(*self, mut m: &sema::FuncCallExpr) {
-		self.args(m.Func.Params, m.Args)
 		if m.Handler != nil {
 			// Handle error handler scope as child.
 			// Because it is actually a child scope.
@@ -1078,14 +408,19 @@ impl exprOptimizer {
 			}
 		}
 
-		if self.data.boundary != nil && isBoundaryValidType(m.Expr.Type) {
-			var := getBoundaryVar(m.Expr.Model)
-			if self.data.boundary.fitsMaxSize(var, m.Index.Model) {
-				mut model := any(&cst::UnsafeIndexingExpr{Node: m})
-				*self.model = unsafe { *(*sema::Expr)(&model) }
-				return
-			}
-			self.data.boundary.pushVar(var, m.Index.Model)
+		// Indexing operations which the bounds check analysis proved to be in range.
+		if boundsAnalyzer != nil && boundsAnalyzer.IsSafe(m) {
+			mut model := any(&cst::UnsafeIndexingExpr{Node: m})
+			*self.model = unsafe { *(*sema::Expr)(&model) }
+		}
+	}
+
+	// The check of the dynamic type of the assertion is removed only if the dynamic assertion
+	// analysis proved that it succeeds on every execution (see dyn/DESIGN.md).
+	fn typeAssertion(*self, mut m: &sema::TypeAssertionExpr) {
+		if dynAnalyzer != nil && dynAnalyzer.IsSafe(m) {
+			mut model := any(&cst::UnsafeTypeAssertionExpr{Base: m})
+			*self.model = unsafe { *(*sema::Expr)(&model) }
 		}
 	}
 
@@ -1101,16 +436,10 @@ impl exprOptimizer {
 	fn inspectStep(*self, mut &m: *sema::Expr) {
 		self.model = unsafe { (&sema::Expr)(m) }
 		match type *m {
-		| &sema::CastingExpr:
-			self.casting((*m).(&sema::CastingExpr))
 		| &sema::BinaryExpr:
 			self.binary((*m).(&sema::BinaryExpr))
 		| &sema::UnaryExpr:
 			self.unary((*m).(&sema::UnaryExpr))
-		| &sema::StructLitExpr:
-			self.structureLit((*m).(&sema::StructLitExpr))
-		| &sema::TypeAssertionExpr:
-			self.typeAssertion((*m).(&sema::TypeAssertionExpr))
 		| &sema::FuncCallExpr:
 			self.funcCall((*m).(&sema::FuncCallExpr))
 		| &sema::BuiltinCopyCallExpr:
@@ -1121,6 +450,8 @@ impl exprOptimizer {
 			self.lenCall((*m).(&sema::BuiltinLenCallExpr))
 		| &sema::IndexingExpr:
 			self.indexing((*m).(&sema::IndexingExpr))
+		| &sema::TypeAssertionExpr:
+			self.typeAssertion((*m).(&sema::TypeAssertionExpr))
 		| &sema::AnonFuncExpr:
 			self.anonFunc((*m).(&sema::AnonFuncExpr))
 		|:
@@ -1134,82 +465,34 @@ impl exprOptimizer {
 	}
 }
 
-// Checks for bit-shifting optimizations.
-//
-// Reports true if conditions are:
-// - l is integer
-// - r is integer
-// - r is constant
-// - r is power of two
-//
-// As a result: returns whether bit-shifting is possible and what nth power of 2^r.
-// Assumes the model r is constant.
-fn checkForBitShiftOpt(mut l: &sema::OperandExpr, mut r: &sema::OperandExpr): (ok: bool, x: u64) {
-	lp := l.Type.Prim()
-	rp := r.Type.Prim()
-	if !types::IsInt(lp.String()) || !types::IsInt(rp.String()) {
-		return false, 0
-	}
-	x = r.Model.(&constant::Const).AsU64()
-	if !isPowerOfTwo(x) {
-		return false, 0
-	}
-	ok = true
-	x = u64(bits::TrailingZeros64(x))
-	return
-}
-
 fn isPowerOfTwo(x: u64): bool {
 	return x != 0 && x&(x-1) == 0
 }
 
-// Reports l and r the same lvalue expression.
-fn areSameLvalueExpr(l: sema::Expr, r: sema::Expr): bool {
-	match type l {
-	| &sema::Var:
-		// Compare values directly.
-		// If the l and r have same pointers, means same variable.
-		return l == r
-	| &sema::StructSubIdentExpr:
-		match type r {
-		| &sema::StructSubIdentExpr:
-			break
-		|:
-			return false
-		}
-		lsi := l.(&sema::StructSubIdentExpr)
-		rsi := r.(&sema::StructSubIdentExpr)
-		// Compare fields directly.
-		// If the l and r have same pointers,
-		// means same variable of same struct instance.
-		if lsi.Field != rsi.Field {
-			return false
-		}
-		// Check head expressions used for field access.
-		return areSameLvalueExpr(lsi.Expr.Model, rsi.Expr.Model)
-	| &sema::UnaryExpr:
-		ul := l.(&sema::UnaryExpr)
-		ur, _ := r.(&sema::UnaryExpr)
-		if ur != nil {
-			// Unary operators should have the same operator.
-			// The operator does not matter.
-			if ul.Op.ID != ur.Op.ID || ul.Op.Kind != ur.Op.Kind {
-				return false
-			}
-			// Check expressions used for unary.
-			return areSameLvalueExpr(ul.Expr.Model, ur.Expr.Model)
-		}
-		return false
+// Reports whether the operand is a constant or a variable.
+// Evaluating such an operand can not change any memory.
+fn isSimpleOperand(mut m: &sema::OperandExpr): bool {
+	mut model := m.Model
+	mut c, casting := model.(&sema::CastingExpr)
+	if casting && c.Expr.Type.Slice() != nil {
+		model = c.Expr.Model
+	}
+	match type model {
+	| &constant::Const | &sema::Var:
+		return true
 	|:
 		return false
 	}
 }
 
-fn valuesAreConstant(values: []&sema::Value): bool {
-	for _, v in values {
-		if !v.IsConst() {
-			return false
-		}
+// Appends the operands of the concatenation expression by the order of the evaluation.
+// The operands which are concatenation expressions are expanded.
+fn collectConcatOperands(mut m: &sema::OperandExpr, mut &ops: *[]&sema::OperandExpr) {
+	mut b, ok := m.Model.(&sema::BinaryExpr)
+	if ok {
+		collectConcatOperands(b.Left, ops)
+		collectConcatOperands(b.Right, ops)
+		return
 	}
-	return true
+	*ops = append(*ops, m)
 }

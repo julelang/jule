@@ -1,0 +1,844 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "julec/opt/ssa"
+use "std/jule/ast"
+use "std/jule/constant"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Operations of the dynamic type analysis, on top of the generic SSA operations.
+const (
+	// The nil interface.
+	OpNilC: int = ssa::OpUserBase + iota
+
+	// A value which was converted to an interface from a concrete type. Aux is the number of
+	// the fact (lowerer.facts).
+	OpConcrete
+
+	// A type assertion whose check is to decide on. Args[0] is the operand.
+	OpSite
+)
+
+// Assertion to decide on.
+struct Site {
+	Expr: &sema::TypeAssertionExpr
+	Val:  int // OpSite value.
+}
+
+// What is known about the dynamic data of an interface value: it was made by converting a value of
+// the type Typ to the interface Iface (nil for any and type enums, the trait for traits).
+//
+// This is exactly what decides the check of an assertion: the check compares the type data of the
+// value with the type data of the target. The type data of a value of any is chosen by the type of
+// the converted value, the one of a trait value by the trait and the type of the converted value.
+// Types which are equal (sema::Type.Equal) have the same type data.
+struct fact {
+	Iface: &sema::Trait
+	Typ:   &sema::Type
+}
+
+impl fact {
+	// Reports whether the check of the assertion passes for every value of the fact.
+	fn matches(mut *self, mut e: &sema::TypeAssertionExpr): bool {
+		if e == nil || e.Expr == nil || e.Expr.Type == nil || e.Type == nil {
+			return false
+		}
+		if !isIface(e.Expr.Type) || ifaceOf(e.Expr.Type) != self.Iface {
+			return false
+		}
+		return self.Typ.Equal(e.Type)
+	}
+}
+
+// A fact which holds for a variable after the statement which evaluated its assertion.
+struct pending {
+	V:    &sema::Var
+	Fact: int
+}
+
+// Lowers a function body into a pre-SSA ssa::Func.
+//
+// The only storage which is modeled is a tracked variable: a local variable of interface type which
+// nobody can reach but by its name (see scanner). It is an SSA variable. It changes only by the
+// assignments to it. There is no model of memory: a value which is read from a field, an element, a
+// global, a dereference or a call result is unknown, and so is everything else which is not understood.
+struct lowerer {
+	f:    &ssa::Func
+	cur:  int
+	scan: &scanner
+
+	entry:  int
+	vars:   map[uintptr]int
+	facts:  []fact
+	pend:   []pending
+	walkr:  &obj::ExprInspector
+	markr:  &obj::ExprInspector
+	brk:    map[uintptr]int
+	cont:   map[uintptr]int
+	labels: map[uintptr]int
+	cases:  map[uintptr]int
+
+	sites: []Site
+
+	bail: bool
+}
+
+impl lowerer {
+	fn new(mut sc: &scanner): &lowerer {
+		mut l := &lowerer{
+			f:      ssa::Func.New(),
+			scan:   sc,
+			vars:   make(map[uintptr]int),
+			walkr:  obj::ExprInspector.New(),
+			markr:  obj::ExprInspector.New(),
+			brk:    make(map[uintptr]int),
+			cont:   make(map[uintptr]int),
+			labels: make(map[uintptr]int),
+			cases:  make(map[uintptr]int),
+		}
+		l.entry = l.f.CFG.NewBlock()
+		body := l.f.CFG.NewBlock()
+		l.f.CFG.AddEdge(l.entry, body)
+		l.cur = body
+		return l
+	}
+
+	fn newBlock(mut *self): int { return self.f.CFG.NewBlock() }
+
+	fn ensure(mut *self) {
+		if self.cur < 0 {
+			self.cur = self.newBlock()
+		}
+	}
+
+	fn jump(mut *self, to: int) {
+		if self.cur >= 0 {
+			self.f.CFG.AddEdge(self.cur, to)
+			self.cur = -1
+		}
+	}
+
+	fn emit(mut *self, op: int, args: ...int): int {
+		self.ensure()
+		return self.f.Emit(self.cur, op, args...)
+	}
+
+	fn unknown(mut *self): int { return self.emit(ssa::OpUnknown) }
+
+	// Registers a variable whose value is not known at the function entry.
+	fn newVar(mut *self): int {
+		id := self.f.NewVar()
+		u := self.f.Emit(self.entry, ssa::OpUnknown)
+		self.f.EmitStore(self.entry, id, u)
+		return id
+	}
+
+	fn store(mut *self, vr: int, val: int) {
+		self.ensure()
+		self.f.EmitStore(self.cur, vr, val)
+	}
+
+	fn load(mut *self, vr: int): int {
+		self.ensure()
+		return self.f.EmitLoad(self.cur, vr)
+	}
+
+	// Returns the number of the fact, creates it if it is new.
+	fn intern(mut *self, mut iface: &sema::Trait, mut t: &sema::Type): int {
+		for (i, mut ft) in self.facts {
+			if ft.Iface == iface && ft.Typ.Equal(t) {
+				return i
+			}
+		}
+		self.facts = append(self.facts, fact{Iface: iface, Typ: t})
+		return len(self.facts) - 1
+	}
+
+	// Emits the value which holds the fact.
+	fn factValue(mut *self, k: int): int {
+		id := self.emit(OpConcrete)
+		self.f.Values[id].Aux = i64(k)
+		return id
+	}
+
+	// Emits the value which was converted to the interface from the type.
+	fn concrete(mut *self, mut iface: &sema::Trait, mut t: &sema::Type): int {
+		return self.factValue(self.intern(iface, t))
+	}
+
+	// Reports whether the assertion site is proven to succeed.
+	fn siteSafe(mut *self, s: &solver, site: &ssa::Value, mut e: &sema::TypeAssertionExpr): bool {
+		st := s.st[site.Args[0]]
+		if st < firstFact || st-firstFact >= len(self.facts) {
+			return false
+		}
+		return self.facts[st-firstFact].matches(e)
+	}
+
+	// ---- variables ----
+
+	// Reports whether nobody can reach the memory of the variable but by its name: a local variable
+	// which is not captured, not address-taken and not a reference.
+	fn private(*self, mut v: &sema::Var): bool {
+		if v == nil || v.Scope == nil || self.scan.escaped[uintptr(v)] {
+			return false
+		}
+		const mask = ast::F_REFERENCE | ast::F_STATIC | ast::F_EXTERN
+		return v.AST.Flags&mask == 0
+	}
+
+	// Reports whether the variable is an SSA variable of the analysis.
+	fn tracked(*self, mut v: &sema::Var): bool {
+		return self.private(v) && isIface(v.Type)
+	}
+
+	// Returns the SSA variable of the tracked variable.
+	fn varOf(mut *self, mut v: &sema::Var): int {
+		p := uintptr(v)
+		mut id, ok := self.vars[p]
+		if ok {
+			return id
+		}
+		id = self.newVar()
+		self.vars[p] = id
+		return id
+	}
+
+	// Stores the value (-1 for unknown) to the variable if it is tracked.
+	fn setVar(mut *self, mut v: &sema::Var, val: int) {
+		if !self.tracked(v) {
+			return
+		}
+		if val < 0 {
+			self.store(self.varOf(v), self.unknown())
+		} else {
+			self.store(self.varOf(v), val)
+		}
+	}
+
+	// Declares the variable with the value (-1 for unknown). Every execution of the declaration
+	// creates a new variable, so the value of the old one does not hold.
+	fn declare(mut *self, mut v: &sema::Var, val: int) {
+		if v == nil {
+			return
+		}
+		self.ensure()
+		self.setVar(v, val)
+	}
+
+	// Stores the value to the target of an assignment. Only a variable can be tracked: any other
+	// target (field, element, dereference) is not a tracked variable, nobody can reach one by
+	// another name.
+	fn assignTo(mut *self, mut target: sema::Expr, val: int) {
+		mut v, ok := target.(&sema::Var)
+		if ok {
+			self.setVar(v, val)
+		}
+	}
+
+	// Returns the value which the expression has when it is an interface value which is
+	// understood, otherwise -1. This does not lower the assertions inside of the expression,
+	// the walk of the statement does (see eval).
+	fn value(mut *self, mut m: sema::Expr): int {
+		if m == nil {
+			return -1
+		}
+		match type m {
+		| &constant::Const:
+			mut c := m.(&constant::Const)
+			if c.IsNil() {
+				return self.emit(OpNilC)
+			}
+		| &sema::Var:
+			mut v := m.(&sema::Var)
+			if self.tracked(v) {
+				return self.load(self.varOf(v))
+			}
+		| &sema::CastingExpr:
+			return self.casting(m.(&sema::CastingExpr))
+		|:
+		}
+		return -1
+	}
+
+	// Value of the operand model of the type src after its implicit conversion to the type dest,
+	// following what the code generation does with it (cxx casting and pureAssign). The conversion is
+	// the identity when same is true. Everything which is not exactly understood is unknown (-1).
+	//
+	// The semantic analysis does not always put the conversion into the tree (the right side of an
+	// assignment is stored before the conversion), so the conversion is derived from the types.
+	fn convert(mut *self, mut dest: &sema::Type, mut src: &sema::Type, mut model: sema::Expr, same: bool): int {
+		if dest == nil || src == nil || !isIface(dest) {
+			return -1
+		}
+		if dest.Extern() || src.Extern() {
+			return -1
+		}
+		if src.IsNil() {
+			return self.emit(OpNilC)
+		}
+		// Same type: the operand itself.
+		if same {
+			return self.value(model)
+		}
+		if obj::IsAny(dest) {
+			if obj::IsAny(src) {
+				// any <-> type enum: the same value, with the same type data.
+				if src.SoftStruct() == nil {
+					return self.value(model)
+				}
+				return -1
+			}
+			// Everything else is boxed with its own type, a trait value too.
+			return self.concrete(nil, src)
+		}
+		// Trait target. Trait to trait maps the type data, raw pointers are reinterpreted.
+		mut tr := dest.Trait()
+		if tr == nil || src.Trait() != nil || src.Ptr() != nil || obj::IsAny(src) {
+			return -1
+		}
+		return self.concrete(tr, src)
+	}
+
+	// Value of the explicit or implicit conversion expression.
+	fn casting(mut *self, mut c: &sema::CastingExpr): int {
+		if c.Type == nil || c.Expr == nil || c.Expr.Type == nil {
+			return -1
+		}
+		return self.convert(c.Type, c.Expr.Type, c.Expr.Model, c.Type.ActualEqual(c.Expr.Type))
+	}
+
+	// Value which is stored to a variable of the type dest from the value (its type is before the
+	// conversion to dest, if there is one).
+	fn assigned(mut *self, mut dest: &sema::Type, mut v: &sema::Value): int {
+		return self.assignedModel(dest, v.Type, v.Model)
+	}
+
+	fn assignedModel(mut *self, mut dest: &sema::Type, mut src: &sema::Type, mut model: sema::Expr): int {
+		if dest == nil || src == nil || !isIface(dest) {
+			return -1
+		}
+		return self.convert(dest, src, model, src.IsNil() || src.Equal(dest))
+	}
+
+	// ---- expressions ----
+
+	// Walks the expression, lowers the assertions in it and the scopes of the handlers of fallible
+	// calls. The assertions of an expression are all decided on the state before the statement of the
+	// expression: an expression can not assign a variable, but the handler of a call is a scope
+	// which can, so the assertions of an expression which has a handler are not decided at all.
+	// The skipped assertion (a comma-ok assertion, which never panics) is not a site.
+	fn eval(mut *self, mut m: sema::Expr, skip: uintptr, sites: bool) {
+		if m == nil {
+			return
+		}
+		mut w := &walker{skip: skip, marks: make(map[uintptr]bool), markr: self.markr}
+		mut mm := m
+		self.walkr.Inspect(&mm, fn|mut e| unsafe { w.visit(e) })
+		if sites && len(w.handlers) == 0 {
+			for (_, mut a) in w.asserts {
+				self.site(a, !w.marks[uintptr(a)])
+			}
+		}
+		for (_, mut h) in w.handlers {
+			self.handler(h)
+		}
+	}
+
+	// Lowers the assertion. An assertion which is always evaluated, if it does not panic, tells
+	// that its operand holds the type: that is the fact for the code which follows (see flush).
+	fn site(mut *self, mut a: &sema::TypeAssertionExpr, always: bool) {
+		if a.Expr == nil || a.Type == nil || a.Expr.Type == nil || !isIface(a.Expr.Type) {
+			return
+		}
+		// The target of an assertion is a concrete type; anything else is not decided.
+		if isIface(a.Type) {
+			return
+		}
+		mut x := self.value(a.Expr.Model)
+		if x < 0 {
+			x = self.unknown()
+		}
+		site := self.emit(OpSite, x)
+		self.sites = append(self.sites, Site{Expr: a, Val: site})
+		if !always {
+			return
+		}
+		mut v, ok := a.Expr.Model.(&sema::Var)
+		if ok && self.tracked(v) {
+			self.pend = append(self.pend, pending{V: v, Fact: self.intern(ifaceOf(a.Expr.Type), a.Type)})
+		}
+	}
+
+	// Applies the facts which the assertions of the statement proved to the variables. It is
+	// called after the whole statement was evaluated and before the statement assigns anything.
+	fn flush(mut *self) {
+		for (_, mut p) in self.pend {
+			self.setVar(p.V, self.factValue(p.Fact))
+		}
+		self.pend = nil
+	}
+
+	// Lowers the handler scope of a fallible call, which runs or not after the call.
+	fn handler(mut *self, mut h: &sema::Scope) {
+		self.ensure()
+		hb := self.newBlock()
+		ok := self.newBlock()
+		merge := self.newBlock()
+		self.f.CFG.AddEdge(self.cur, hb)
+		self.f.CFG.AddEdge(self.cur, ok)
+		self.cur = hb
+		self.lowerScope(h)
+		self.jump(merge)
+		self.cur = ok
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	// ---- scopes and statements ----
+	fn lowerScope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		if s.Traits&sema::ST_DEFER != 0 {
+			// A deferred scope runs when the scope which contains it ends, not at the function exit: whatever it
+			// assigns happens before the statements which follow that scope. This lowering does not model that
+			// exit, so the type of a variable proven before it could be used after it. The whole function is
+			// left unanalyzed: all its assertions stay checked.
+			self.bail = true
+			return
+		}
+		for (_, mut st) in s.Stmts {
+			if self.bail {
+				break
+			}
+			self.stmt(st)
+		}
+	}
+
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		self.pend = nil
+		match type st {
+		| &sema::Scope:
+			self.lowerScope(st.(&sema::Scope))
+		| &sema::Var:
+			self.varDecl(st.(&sema::Var))
+		| &sema::Value:
+			self.valueStmt(st.(&sema::Value))
+		| &sema::Conditional:
+			self.conditional(st.(&sema::Conditional))
+		| &sema::InfIter:
+			self.infIter(st.(&sema::InfIter))
+		| &sema::WhileIter:
+			self.whileIter(st.(&sema::WhileIter))
+		| &sema::RangeIter:
+			self.rangeIter(st.(&sema::RangeIter))
+		| &sema::Continue:
+			mut c := st.(&sema::Continue)
+			t, ok := self.cont[c.It]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Break:
+			mut b := st.(&sema::Break)
+			mut key := b.It
+			if key == 0 {
+				key = b.Match
+			}
+			if key == 0 {
+				key = b.Select
+			}
+			t, ok := self.brk[key]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Label:
+			l := self.labelBlock(uintptr(st.(&sema::Label)))
+			self.jump(l)
+			self.cur = l
+		| &sema::Goto:
+			mut g := st.(&sema::Goto)
+			if g.Label == nil {
+				self.bail = true
+				return
+			}
+			self.jump(self.labelBlock(uintptr(g.Label)))
+		| &sema::Postfix:
+			self.eval(st.(&sema::Postfix).Expr, 0, true)
+		| &sema::Assign:
+			self.assign(st.(&sema::Assign))
+		| &sema::MultiAssign:
+			self.multiAssign(st.(&sema::MultiAssign))
+		| &sema::Match:
+			self.matchStmt(st.(&sema::Match))
+		| &sema::Fall:
+			t, ok := self.cases[st.(&sema::Fall).DestCase]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Return:
+			self.eval(st.(&sema::Return).Expr, 0, true)
+			self.cur = -1
+		| &sema::Select:
+			self.selectStmt(st.(&sema::Select))
+		| &sema::Use:
+			mut u := st.(&sema::Use)
+			if u.Value != nil {
+				self.eval(u.Value.Model, 0, true)
+			}
+		| &sema::Throw:
+			mut t := st.(&sema::Throw)
+			if t.Error != nil {
+				self.eval(t.Error.Model, 0, true)
+			}
+			self.cur = -1
+		|:
+			self.bail = true
+		}
+		self.pend = nil
+	}
+
+	fn labelBlock(mut *self, p: uintptr): int {
+		mut b, ok := self.labels[p]
+		if ok {
+			return b
+		}
+		b = self.newBlock()
+		self.labels[p] = b
+		return b
+	}
+
+	fn varDecl(mut *self, mut v: &sema::Var) {
+		if v.AST.Flags&ast::F_CONST != 0 {
+			return
+		}
+		if v.Value != nil && v.IsInitialized() {
+			self.eval(v.Value.Model, 0, true)
+			val := self.assigned(v.Type, v.Value)
+			self.flush()
+			self.declare(v, val)
+			return
+		}
+		// Zero value: the nil interface.
+		if isIface(v.Type) {
+			self.declare(v, self.emit(OpNilC))
+			return
+		}
+		self.declare(v, -1)
+	}
+
+	fn valueStmt(mut *self, mut v: &sema::Value) {
+		self.eval(v.Model, 0, true)
+		self.flush()
+		match type v.Model {
+		| &sema::BuiltinPanicCallExpr:
+			self.cur = -1
+		|:
+		}
+	}
+
+	fn assign(mut *self, mut a: &sema::Assign) {
+		self.eval(a.Right.Model, 0, true)
+		self.eval(a.Left.Model, 0, true)
+		mut val := -1
+		if a.Op.ID == token::ASSIGN {
+			val = self.assignedModel(a.Left.Type, a.Right.Type, a.Right.Model)
+		}
+		// The facts of the assertions come before the store: the assignment wins.
+		// A target which is not a variable could contain assertions of its own, which are
+		// not ordered with the ones of the right side: no fact then.
+		_, isVar := a.Left.Model.(&sema::Var)
+		if isVar {
+			self.flush()
+		}
+		self.assignTo(a.Left.Model, val)
+	}
+
+	fn multiAssign(mut *self, mut a: &sema::MultiAssign) {
+		mut n := len(a.Decls)
+		if n == 0 {
+			n = len(a.Left)
+		}
+		mut vals := make([]int, n)
+		for i in vals {
+			vals[i] = -1
+		}
+		// The comma-ok assertion never panics: it is not a site, and it is not rewritten.
+		mut skip := uintptr(0)
+		mut ta, isAssertion := a.Right.(&sema::TypeAssertionExpr)
+		if isAssertion {
+			skip = uintptr(ta)
+		}
+		self.eval(a.Right, skip, true)
+		mut tuple, _ := a.Right.(&sema::TupleExpr)
+		if tuple != nil && len(tuple.Values) == n {
+			// The values are evaluated first, then the targets are assigned from left to right.
+			for (i, mut tv) in tuple.Values {
+				let mut dest: &sema::Type = nil
+				if len(a.Decls) > 0 {
+					if a.Decls[i] != nil {
+						dest = a.Decls[i].Type
+					}
+				} else if a.Left[i] != nil {
+					dest = a.Left[i].Type
+				}
+				vals[i] = self.assigned(dest, tv)
+			}
+		}
+		if len(a.Decls) > 0 {
+			self.flush()
+			for (i, mut d) in a.Decls {
+				if d == nil {
+					continue
+				}
+				self.declare(d, vals[i])
+			}
+			return
+		}
+		// The targets can contain assertions of their own. They are evaluated in an order
+		// which is not modeled here, so they are not sites, and the facts are dropped.
+		self.pend = nil
+		for (i, mut l) in a.Left {
+			if l == nil || l.Model == nil {
+				continue
+			}
+			self.eval(l.Model, 0, false)
+			self.assignTo(l.Model, vals[i])
+		}
+	}
+
+	fn conditional(mut *self, mut c: &sema::Conditional) {
+		merge := self.newBlock()
+		for (_, mut e) in c.Elifs {
+			if e == nil {
+				continue
+			}
+			thenB := self.newBlock()
+			elseB := self.newBlock()
+			self.eval(e.Expr, 0, true)
+			self.opaqueBranch(thenB, elseB)
+			self.cur = thenB
+			self.lowerScope(e.Scope)
+			self.jump(merge)
+			self.cur = elseB
+		}
+		if c.Default != nil {
+			self.lowerScope(c.Default.Scope)
+		}
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	fn infIter(mut *self, mut it: &sema::InfIter) {
+		header := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn whileIter(mut *self, mut it: &sema::WhileIter) {
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		if it.Expr != nil {
+			self.eval(it.Expr, 0, true)
+			self.opaqueBranch(body, exit)
+		} else {
+			self.jump(body)
+		}
+		mut next := header
+		if it.Next != nil {
+			next = self.newBlock()
+		}
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = next
+		self.cur = body
+		self.lowerScope(it.Scope)
+		if it.Next != nil {
+			self.jump(next)
+			self.cur = next
+			self.stmt(it.Next)
+		}
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn rangeIter(mut *self, mut it: &sema::RangeIter) {
+		self.eval(it.Expr.Model, 0, true)
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		// The loop may stop before every iteration; the body is entered
+		// with new variables each time.
+		self.f.CFG.AddEdge(header, body)
+		self.f.CFG.AddEdge(header, exit)
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.cur = body
+		if it.KeyA != nil {
+			self.declare(it.KeyA, -1)
+		}
+		if it.KeyB != nil {
+			self.declare(it.KeyB, -1)
+		}
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn matchStmt(mut *self, mut m: &sema::Match) {
+		exit := self.newBlock()
+		self.brk[uintptr(m)] = exit
+		// Case bodies.
+		mut bodies := make([]int, len(m.Cases))
+		for i in bodies {
+			bodies[i] = self.newBlock()
+			if m.Cases[i] != nil {
+				self.cases[uintptr(m.Cases[i])] = bodies[i]
+			}
+		}
+		mut defBody := exit
+		if m.Default != nil {
+			defBody = self.newBlock()
+			self.cases[uintptr(m.Default)] = defBody
+		}
+		isBool := m.Expr.Constant != nil && m.Expr.Constant.IsBool()
+		typeMatch := m.Flags&sema::F_TYPE != 0
+		if !isBool {
+			self.eval(m.Expr.Model, 0, true)
+		}
+		for (i, mut c) in m.Cases {
+			if c == nil {
+				continue
+			}
+			for (_, mut e) in c.Exprs {
+				next := self.newBlock()
+				if !typeMatch {
+					self.eval(e.Model, 0, true)
+				}
+				self.opaqueBranch(bodies[i], next)
+				self.cur = next
+			}
+		}
+		self.jump(defBody)
+		for (i, mut c) in m.Cases {
+			if c == nil {
+				continue
+			}
+			self.cur = bodies[i]
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if m.Default != nil {
+			self.cur = defBody
+			self.lowerScope(m.Default.Scope)
+			self.jump(exit)
+		}
+		self.cur = exit
+	}
+
+	fn selectStmt(mut *self, mut s: &sema::Select) {
+		exit := self.newBlock()
+		self.brk[uintptr(s)] = exit
+		self.ensure()
+		disp := self.cur
+		self.cur = -1
+		for (_, mut c) in s.Cases {
+			if c == nil {
+				continue
+			}
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			if c.Stmt != nil {
+				self.stmt(c.Stmt)
+			}
+			self.ensure()
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if s.Default != nil {
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			self.lowerScope(s.Default.Scope)
+			self.jump(exit)
+		}
+		if len(s.Cases) == 0 && s.Default == nil {
+			self.f.CFG.AddEdge(disp, exit)
+		}
+		self.cur = exit
+	}
+
+	// Both outcomes of a condition are possible: no condition is understood.
+	fn opaqueBranch(mut *self, t: int, f: int) {
+		self.ensure()
+		self.f.CFG.AddEdge(self.cur, t)
+		self.f.CFG.AddEdge(self.cur, f)
+		self.cur = -1
+	}
+}
+
+// Collects what the lowering needs from the nodes of an expression.
+struct walker {
+	skip:     uintptr
+	asserts:  []&sema::TypeAssertionExpr
+	handlers: []&sema::Scope
+
+	// The assertions which are evaluated only under a condition: in the right operand of && and ||.
+	marks: map[uintptr]bool
+	markr: &obj::ExprInspector
+}
+
+impl walker {
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		match type *e {
+		| &sema::TypeAssertionExpr:
+			mut a := (*e).(&sema::TypeAssertionExpr)
+			if uintptr(a) != self.skip {
+				self.asserts = append(self.asserts, a)
+			}
+		| &sema::FuncCallExpr:
+			mut fc := (*e).(&sema::FuncCallExpr)
+			if fc.Handler != nil {
+				self.handlers = append(self.handlers, fc.Handler)
+			}
+		| &sema::BinaryExpr:
+			mut b := (*e).(&sema::BinaryExpr)
+			if b.Op != nil && (b.Op.ID == token::LAND || b.Op.ID == token::LOR) && b.Right != nil {
+				mut r := b.Right.Model
+				mut w := self
+				self.markr.Inspect(&r, fn|mut x| unsafe { w.mark(x) })
+			}
+		|:
+		}
+	}
+
+	fn mark(mut *self, mut &e: *sema::Expr) {
+		match type *e {
+		| &sema::TypeAssertionExpr:
+			self.marks[uintptr((*e).(&sema::TypeAssertionExpr))] = true
+		|:
+		}
+	}
+}

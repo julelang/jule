@@ -1,0 +1,501 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "julec/opt/ssa"
+use "std/jule/ast"
+use "std/jule/constant"
+use "std/jule/sema"
+use "std/jule/token"
+use "std/jule/types"
+
+// Reports whether the expression contains something which may change the tracked memory
+// (see nodeEffect) in an unspecified order relative to the other parts of the expression.
+fn hasCall(mut insp: &obj::ExprInspector, mut m: sema::Expr): bool {
+	if m == nil {
+		return false
+	}
+	mut cf := &callFinder{}
+	mut mm := m
+	insp.Inspect(&mm, fn|mut e| unsafe { cf.visit(e) })
+	return cf.found
+}
+
+struct callFinder {
+	found: bool
+}
+
+impl callFinder {
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		if nodeEffect(*e) != effNone {
+			self.found = true
+		}
+	}
+}
+
+impl lowerer {
+	// Lowers the expression, returns the integer value of it, or -1 if it is not an integer.
+	fn expr(mut *self, mut m: sema::Expr, mut t: &sema::Type): int {
+		v, _ := self.exprLen(m, t)
+		return v
+	}
+
+	fn value(mut *self, mut v: &sema::Value): int {
+		if v == nil {
+			return -1
+		}
+		return self.expr(v.Model, v.Type)
+	}
+
+	// Evaluates a boolean expression for its value: only effects and the short circuit
+	// control flow are modeled.
+	fn valueCond(mut *self, mut m: sema::Expr) {
+		tb := self.newBlock()
+		fb := self.newBlock()
+		merge := self.newBlock()
+		self.cond(m, tb, fb)
+		self.cur = tb
+		self.jump(merge)
+		self.cur = fb
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	// Lowers the expression, returns its integer value and, for slices and strings, its length.
+	// -1 is returned for the parts which does not exist for the type of the expression.
+	fn exprLen(mut *self, mut m: sema::Expr, mut t: &sema::Type): (int, int) {
+		if m == nil {
+			return -1, -1
+		}
+		mut ty := intTypeOf(t)
+		lenT := isLenTracked(t)
+		match type m {
+		| &constant::Const:
+			mut c := m.(&constant::Const)
+			if !ty.Ok && c.IsInt() {
+				ty = self.modelInt(m)
+			}
+			if ty.Ok && c.IsInt() {
+				if !ty.Signed && ty.Bits == 64 && c.AsU64() > u64(1<<62) {
+					return self.unknown(ty), -1
+				}
+				return self.constant(c.AsI64(), ty), -1
+			}
+			if c.IsString() {
+				return -1, self.constant(i64(len(c.ReadString())), self.intType())
+			}
+			if c.IsNil() && lenT {
+				return -1, self.constant(0, self.intType())
+			}
+			return self.fallbackVal(ty, lenT)
+		| &sema::Var:
+			mut v := m.(&sema::Var)
+			if v.Value != nil && v.Value.Constant != nil && v.AST.Flags&ast::F_CONST != 0 {
+				return self.exprLen(v.Value.Constant, t)
+			}
+			mut val := -1
+			mut ln := -1
+			if ty.Ok {
+				vr := self.varOf(v)
+				if vr >= 0 {
+					val = self.load(vr)
+				} else {
+					val = self.unknown(ty)
+				}
+			}
+			if lenT {
+				lv := self.lenVarOf(v)
+				if lv >= 0 {
+					ln = self.load(lv)
+				} else {
+					ln = self.memLen(m)
+				}
+			}
+			return val, ln
+		| &sema::BinaryExpr:
+			return self.binary(m.(&sema::BinaryExpr), ty, lenT)
+		| &sema::UnaryExpr:
+			return self.unary(m.(&sema::UnaryExpr), ty, lenT)
+		| &sema::CastingExpr:
+			mut c := m.(&sema::CastingExpr)
+			st := intTypeOf(c.Expr.Type)
+			sv := self.value(c.Expr)
+			if ty.Ok {
+				if st.Ok && sv >= 0 {
+					return self.emit(OpConv, ty, sv), -1
+				}
+				return self.unknown(ty), -1
+			}
+			return self.fallbackVal(ty, lenT)
+		| &sema::IndexingExpr:
+			return self.indexing(m.(&sema::IndexingExpr), ty, lenT)
+		| &sema::SlicingExpr:
+			return self.slicing(m.(&sema::SlicingExpr), ty, lenT)
+		| &sema::StructSubIdentExpr:
+			mut s := m.(&sema::StructSubIdentExpr)
+			self.value(s.Expr)
+			if s.Method != nil {
+				return self.fallbackVal(ty, lenT)
+			}
+			if lenT {
+				return -1, self.memLen(m)
+			}
+			return self.fallbackVal(ty, lenT)
+		| &sema::FuncCallExpr:
+			self.call(m.(&sema::FuncCallExpr))
+			return self.fallbackVal(ty, lenT)
+		| &sema::BuiltinLenCallExpr:
+			mut b := m.(&sema::BuiltinLenCallExpr)
+			mut et := b.Expr.Type
+			n := arrayLenOf(et)
+			if n >= 0 {
+				self.value(b.Expr)
+				return self.constant(i64(n), self.intType()), -1
+			}
+			if isLenTracked(et) {
+				_, ln := self.exprLen(b.Expr.Model, et)
+				if ln >= 0 {
+					return ln, -1
+				}
+			} else {
+				self.value(b.Expr)
+			}
+			return self.emit(OpLenUnknown, self.intType()), -1
+		| &sema::BuiltinCapCallExpr:
+			self.value(m.(&sema::BuiltinCapCallExpr).Expr)
+			return self.emit(OpLenUnknown, self.intType()), -1
+		| &sema::BuiltinMakeCallExpr:
+			mut b := m.(&sema::BuiltinMakeCallExpr)
+			mut ln := -1
+			if b.Len != nil {
+				lv := self.value(b.Len)
+				if lenT && lv >= 0 {
+					ln = self.emit(OpNonNeg, self.intType(), self.toInt(lv, intTypeOf(b.Len.Type)))
+				}
+			} else if lenT {
+				ln = self.constant(0, self.intType())
+			}
+			if b.Cap != nil {
+				self.value(b.Cap)
+			}
+			if lenT && ln < 0 {
+				ln = self.emit(OpLenUnknown, self.intType())
+			}
+			return -1, ln
+		| &sema::BuiltinAppendCallExpr:
+			mut b := m.(&sema::BuiltinAppendCallExpr)
+			_, dl := self.exprLen(b.Dest.Model, b.Dest.Type)
+			_, el := self.exprLen(b.Elements.Model, b.Elements.Type)
+			// The elements are written into the backing array of the destination
+			// (when the capacity is enough), after the operands are evaluated.
+			self.effect(m)
+			if dl >= 0 && el >= 0 {
+				return -1, self.emit(OpLenAdd, self.intType(), dl, el)
+			}
+			return -1, self.emit(OpLenUnknown, self.intType())
+		| &sema::BuiltinCopyCallExpr:
+			mut b := m.(&sema::BuiltinCopyCallExpr)
+			self.value(b.Dest)
+			self.value(b.Src)
+			self.effect(m)
+			return self.fallbackVal(ty, lenT)
+		| &sema::BuiltinClearCallExpr:
+			self.value(m.(&sema::BuiltinClearCallExpr).Value)
+			self.effect(m)
+			return -1, -1
+		| &sema::BuiltinDeleteCallExpr:
+			mut b := m.(&sema::BuiltinDeleteCallExpr)
+			self.value(b.Dest)
+			self.value(b.Key)
+			self.effect(m)
+			return -1, -1
+		| &sema::SliceExpr:
+			mut s := m.(&sema::SliceExpr)
+			for (_, mut e) in s.Elems {
+				if e != nil {
+					self.value(e)
+				}
+			}
+			return -1, self.constant(i64(len(s.Elems)), self.intType())
+		| &sema::ArrayExpr:
+			mut a := m.(&sema::ArrayExpr)
+			for (_, mut e) in a.Elems {
+				if e != nil {
+					self.value(e)
+				}
+			}
+			return -1, -1
+		| &sema::TupleExpr:
+			for (_, mut e) in m.(&sema::TupleExpr).Values {
+				self.value(e)
+			}
+			return -1, -1
+		| &sema::StructLitExpr:
+			for (_, mut a) in m.(&sema::StructLitExpr).Args {
+				self.value(a.Expr)
+			}
+			return -1, -1
+		| &sema::AllocStructLitExpr:
+			for (_, mut a) in m.(&sema::AllocStructLitExpr).Lit.Args {
+				self.value(a.Expr)
+			}
+			return -1, -1
+		| &sema::MapExpr:
+			for (_, mut e) in m.(&sema::MapExpr).Entries {
+				self.expr(e.Key, nil)
+				self.expr(e.Value, nil)
+			}
+			return -1, -1
+		| &sema::BuiltinPrintCallExpr:
+			self.value(m.(&sema::BuiltinPrintCallExpr).Expr)
+			return -1, -1
+		| &sema::BuiltinPrintlnCallExpr:
+			self.value(m.(&sema::BuiltinPrintlnCallExpr).Expr)
+			return -1, -1
+		| &sema::BuiltinNewCallExpr:
+			self.expr(m.(&sema::BuiltinNewCallExpr).Init, nil)
+			return -1, -1
+		| &sema::AnonFuncExpr
+		| &sema::Type
+		| &sema::FuncIns
+		| &sema::StructIns
+		| &sema::SizeofExpr
+		| &sema::AlignofExpr
+		| &sema::OffsetofExpr
+		| &sema::RuneExpr:
+			return self.fallbackVal(ty, lenT)
+		| &sema::BuiltinPanicCallExpr:
+			self.expr(m.(&sema::BuiltinPanicCallExpr).Expr, nil)
+			self.cur = -1
+			return -1, -1
+		|:
+		}
+		// Not modeled: it may do anything.
+		self.clobber()
+		return self.fallbackVal(ty, lenT)
+	}
+
+	// Applies the memory effect of the node (nodeEffect), after its operands were lowered.
+	fn effect(mut *self, mut m: sema::Expr) {
+		if nodeEffect(m) != effNone {
+			self.clobber()
+		}
+	}
+
+	// Result of the expression with nothing known about it.
+	fn fallbackVal(mut *self, ty: intTy, lenT: bool): (int, int) {
+		mut v := -1
+		mut ln := -1
+		if ty.Ok {
+			v = self.unknown(ty)
+		}
+		if lenT {
+			ln = self.emit(OpLenUnknown, self.intType())
+		}
+		return v, ln
+	}
+
+	fn binary(mut *self, mut b: &sema::BinaryExpr, ty: intTy, lenT: bool): (int, int) {
+		tok := b.Op.ID
+		if tok == token::LAND || tok == token::LOR {
+			self.valueCond(b)
+			return -1, -1
+		}
+		l, ll := self.exprLen(b.Left.Model, b.Left.Type)
+		r, rl := self.exprLen(b.Right.Model, b.Right.Type)
+		if lenT {
+			if tok == token::ADD && ll >= 0 && rl >= 0 {
+				return -1, self.emit(OpLenAdd, self.intType(), ll, rl)
+			}
+			return -1, self.emit(OpLenUnknown, self.intType())
+		}
+		if ty.Ok {
+			op := lowerer.arithOp(tok)
+			if op == 0 || l < 0 || r < 0 {
+				return self.unknown(ty), -1
+			}
+			return self.emit(op, ty, l, r), -1
+		}
+		return -1, -1
+	}
+
+	fn unary(mut *self, mut u: &sema::UnaryExpr, ty: intTy, lenT: bool): (int, int) {
+		x := self.value(u.Expr)
+		if u.Op == nil {
+			return self.fallbackVal(ty, lenT)
+		}
+		if ty.Ok {
+			match u.Op.ID {
+			| token::SUB:
+				if x >= 0 {
+					z := self.constant(0, ty)
+					return self.emit(OpSub, ty, z, x), -1
+				}
+			| token::ADD:
+				if x >= 0 {
+					return x, -1
+				}
+			}
+		}
+		if u.Op.ID == token::MUL && lenT {
+			// Dereference of a pointer to a slice or string.
+			return -1, self.memLen(u)
+		}
+		return self.fallbackVal(ty, lenT)
+	}
+
+	// Lowers an indexing operation and records it as a site to decide on.
+	fn indexing(mut *self, mut ix: &sema::IndexingExpr, ty: intTy, lenT: bool): (int, int) {
+		mut bt := ix.Expr.Type
+		isArr := arrayLenOf(bt)
+		isSeq := isLenTracked(bt)
+		bv, bl := self.exprLen(ix.Expr.Model, bt)
+		_ = bv
+		idx := self.value(ix.Index)
+		// Indexing of constant strings has its own code generation, it is not a site.
+		_, isConstBase := ix.Expr.Model.(&constant::Const)
+		if !isConstBase && idx >= 0 && (isArr >= 0 || (isSeq && bl >= 0)) {
+			site := self.emit(OpSite, self.intType(), idx, bl)
+			mut sv := self.f.Values[site]
+			sv.Aux = i64(isArr)
+			self.sites = append(self.sites, Site{Expr: ix, Val: site})
+			// Facts after the operation succeeded.
+			d := self.describe(idx)
+			mut g := guard{
+				idxVar: -1,
+				lenVar: -1,
+				idxGrd: -1,
+				idxVal: idx,
+				lenVal: bl,
+				arrayN: i64(isArr),
+			}
+			if d.ok {
+				g.idxVar = d.vr
+				g.idxOff = d.off
+				g.idxGrd = d.guard
+			}
+			if isSeq {
+				mut bvar, _ := ix.Expr.Model.(&sema::Var)
+				if bvar != nil {
+					g.lenVar = self.lenVarOf(bvar)
+				}
+			}
+			if g.idxVar >= 0 || g.lenVar >= 0 {
+				self.pend = append(self.pend, g)
+			}
+		}
+		// The element.
+		if lenT {
+			return -1, self.emit(OpLenUnknown, self.intType())
+		}
+		if ty.Ok {
+			return self.unknown(ty), -1
+		}
+		return -1, -1
+	}
+
+	// Returns the integer type of the expression model, Ok is false if it is not known.
+	fn modelInt(*self, mut m: sema::Expr): intTy {
+		match type m {
+		| &sema::Var:
+			return intTypeOf(m.(&sema::Var).Type)
+		| &constant::Const:
+			k := m.(&constant::Const).Kind
+			if types::IsSigInt(k) {
+				return intTy{Bits: bitsOf(k), Signed: true, Ok: true}
+			}
+			if types::IsUnsigInt(k) {
+				return intTy{Bits: bitsOf(k), Signed: false, Ok: true}
+			}
+		| &sema::BinaryExpr:
+			mut b := m.(&sema::BinaryExpr)
+			if lowerer.relOf(b.Op.ID) == 0 && lowerer.arithOp(b.Op.ID) != 0 {
+				return intTypeOf(b.Left.Type)
+			}
+		| &sema::CastingExpr:
+			return intTypeOf(m.(&sema::CastingExpr).Type)
+		| &sema::UnaryExpr:
+			mut u := m.(&sema::UnaryExpr)
+			if u.Op != nil && (u.Op.ID == token::SUB || u.Op.ID == token::ADD) {
+				return intTypeOf(u.Expr.Type)
+			}
+		| &sema::BuiltinLenCallExpr
+		| &sema::BuiltinCapCallExpr:
+			return self.intType()
+		| &sema::FuncCallExpr:
+			mut fc := m.(&sema::FuncCallExpr)
+			if fc.Func != nil {
+				return intTypeOf(fc.Func.Result)
+			}
+		|:
+		}
+		return intTy{}
+	}
+
+	// Lowers a slicing operand which has no type information of its own and converts it to int.
+	fn sliceOperand(mut *self, mut m: sema::Expr): int {
+		ty := self.modelInt(m)
+		if !ty.Ok {
+			self.expr(m, nil)
+			return -1
+		}
+		v := self.expr(m, mkType(ty))
+		if v < 0 {
+			return -1
+		}
+		return self.toInt(v, ty)
+	}
+
+	fn slicing(mut *self, mut s: &sema::SlicingExpr, ty: intTy, lenT: bool): (int, int) {
+		mut bt := s.Expr.Type
+		n := arrayLenOf(bt)
+		_, bl := self.exprLen(s.Expr.Model, bt)
+		lo := self.sliceOperand(s.Left)
+		mut hi := -1
+		if s.Right != nil {
+			hi = self.sliceOperand(s.Right)
+		} else if n >= 0 {
+			hi = self.constant(i64(n), self.intType())
+		} else {
+			hi = bl
+		}
+		if s.Cap != nil {
+			self.sliceOperand(s.Cap)
+		}
+		if lenT || n >= 0 {
+			if lo >= 0 && hi >= 0 {
+				// After success: 0 <= lo <= hi.
+				return -1, self.emit(OpSubChecked, self.intType(), hi, lo)
+			}
+			return -1, self.emit(OpLenUnknown, self.intType())
+		}
+		return -1, -1
+	}
+
+	fn call(mut *self, mut fc: &sema::FuncCallExpr) {
+		if fc.Func == nil || fc.Expr != nil {
+			self.expr(fc.Expr, nil)
+		}
+		for (_, mut a) in fc.Args {
+			self.expr(a, nil)
+		}
+		self.clobber()
+		if fc.Handler != nil {
+			saved := self.noMem
+			hb := self.newBlock()
+			ok := self.newBlock()
+			merge := self.newBlock()
+			self.ensure()
+			self.f.CFG.AddEdge(self.cur, hb)
+			self.f.CFG.AddEdge(self.cur, ok)
+			self.cur = hb
+			self.lowerScope(fc.Handler)
+			self.jump(merge)
+			self.cur = ok
+			self.jump(merge)
+			self.cur = merge
+			self.noMem = saved
+		}
+	}
+}

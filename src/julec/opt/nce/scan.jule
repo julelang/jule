@@ -1,0 +1,504 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "std/conv"
+use "std/jule/ast"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Reports whether the type is a smart pointer (&T): the only type with nil checks to eliminate.
+fn isSptr(mut t: &sema::Type): bool { return t != nil && t.Sptr() != nil }
+
+// Reports whether the variable is a reference variable (`&p: *T`, `*self`): a variable of raw pointer type
+// whose dereference is checked by `checkNilRef`. A reference variable can be initialized with a pointer and can
+// afterwards only be assigned nil, so what it points to is stable but whether it is nil is not.
+fn isRefPtr(mut v: &sema::Var): bool {
+	return v != nil && v.AST != nil && v.AST.Flags&ast::F_REFERENCE != 0 && v.Type != nil && v.Type.Ptr() != nil
+}
+
+// Reports whether the model is a reference variable.
+fn isRefPtrModel(mut m: sema::Expr): bool {
+	mut v, ok := m.(&sema::Var)
+	return ok && isRefPtr(v)
+}
+
+// Reports whether stores to a location of the type can never overwrite a pointer slot.
+// Strings are not scalar here on purpose (the same conservative notion as the other analyses).
+fn isScalarType(mut t: &sema::Type): bool {
+	if t == nil {
+		return false
+	}
+	mut p := t.Prim()
+	return p != nil && !p.IsString() && !p.IsAny()
+}
+
+// Returns the variable which is the root of the lvalue-like expression, or nil.
+fn rootVar(mut m: sema::Expr): &sema::Var {
+	match type m {
+	| &sema::Var:
+		return m.(&sema::Var)
+	| &sema::StructSubIdentExpr:
+		return rootVar((m.(&sema::StructSubIdentExpr)).Expr.Model)
+	| &sema::IndexingExpr:
+		return rootVar((m.(&sema::IndexingExpr)).Expr.Model)
+	| &sema::SlicingExpr:
+		return rootVar((m.(&sema::SlicingExpr)).Expr.Model)
+	| &sema::UnaryExpr:
+		return rootVar((m.(&sema::UnaryExpr)).Expr.Model)
+	| &sema::CastingExpr:
+		return rootVar((m.(&sema::CastingExpr)).Expr.Model)
+	|:
+	}
+	return nil
+}
+
+// Reports whether a dereference is on the path from the root variable to the expression.
+// What lies behind a pointer is not the memory of the variables on the path.
+fn throughDeref(mut m: sema::Expr): bool {
+	match type m {
+	| &sema::StructSubIdentExpr:
+		return throughDeref((m.(&sema::StructSubIdentExpr)).Expr.Model)
+	| &sema::IndexingExpr:
+		return throughDeref((m.(&sema::IndexingExpr)).Expr.Model)
+	| &sema::SlicingExpr:
+		return throughDeref((m.(&sema::SlicingExpr)).Expr.Model)
+	| &sema::CastingExpr:
+		return throughDeref((m.(&sema::CastingExpr)).Expr.Model)
+	| &sema::UnaryExpr:
+		mut u := m.(&sema::UnaryExpr)
+		if u.Op != nil && u.Op.ID == token::MUL {
+			return true
+		}
+		return throughDeref(u.Expr.Model)
+	|:
+	}
+	return false
+}
+
+// Returns the type of the memory location expression (variable, field, dereference), or nil.
+fn locationType(mut m: sema::Expr): &sema::Type {
+	match type m {
+	| &sema::Var:
+		return m.(&sema::Var).Type
+	| &sema::StructSubIdentExpr:
+		mut s := m.(&sema::StructSubIdentExpr)
+		if s.Field == nil {
+			return nil
+		}
+		return s.Field.Type
+	| &sema::UnaryExpr:
+		mut u := m.(&sema::UnaryExpr)
+		if u.Op == nil || u.Op.ID != token::MUL || u.Expr.Type == nil {
+			return nil
+		}
+		mut sp := u.Expr.Type.Sptr()
+		if sp != nil {
+			return sp.Value
+		}
+		mut p := u.Expr.Type.Ptr()
+		if p != nil {
+			return p.Value
+		}
+	|:
+	}
+	return nil
+}
+
+// Memory location of the analysis: the key is a textual path from a root variable.
+struct location {
+	Key:  string
+	Root: uintptr // The variable at the beginning of the path.
+	Bare: bool    // The path is the variable itself.
+	Var:  &sema::Var
+
+	// The last step of the path: "V" the variable itself, "*" a dereference, "F<name>" a field.
+	// Two slots can overlap only if their last steps are alike, or one of them is a dereference
+	// (a pointer can point to any slot): distinct fields never overlap.
+	Last: string
+
+	// For every dereference on the path, the last step of the path before it: the class of the
+	// slot which holds the pointer that is followed. A store to such a slot changes the target
+	// of the path.
+	Slots: []string
+}
+
+// Returns the location of the expression if it is a simple path (variable, field
+// selection, dereference). Reference variables are never part of a path: they are aliases
+// of memory which is not known.
+fn locationOf(mut m: sema::Expr, canon: map[uintptr]uintptr): (location, bool) {
+	match type m {
+	| &sema::Var:
+		mut v := m.(&sema::Var)
+		// A reference variable is an alias of memory which is not known. The one exception is the
+		// receiver of a method (`*self`, `mut *self`): the pointer to the object the method was called
+		// on. `self` is a keyword, so no other variable has this name. Its value can change only by an
+		// assignment (to nil), which clobbers all the memory facts (storeLocation).
+		if v.AST.Flags&ast::F_REFERENCE != 0 && v.AST.Name != "self" {
+			return location{}, false
+		}
+		// A variable which is a copy of another one, and none of them ever changes, is the same pointer:
+		// the paths from both are the same locations (see scanner.finish).
+		mut p := uintptr(v)
+		c, aliased := canon[p]
+		if aliased {
+			p = c
+		}
+		return location{Key: "V" + conv::FormatUint(u64(p), 16), Root: p, Bare: true, Var: v, Last: "V"}, true
+	| &sema::StructSubIdentExpr:
+		mut s := m.(&sema::StructSubIdentExpr)
+		if s.Field == nil || s.Method != nil {
+			return location{}, false
+		}
+		mut base, ok := locationOf(s.Expr.Model, canon)
+		if !ok {
+			return location{}, false
+		}
+		return location{Key: base.Key + ".F" + conv::FormatUint(u64(uintptr(s.Field)), 16), Root: base.Root, Last: "F" + s.Field.Decl.AST.Name, Slots: base.Slots}, true
+	| &sema::UnaryExpr:
+		mut u := m.(&sema::UnaryExpr)
+		if u.Op == nil || u.Op.ID != token::MUL {
+			return location{}, false
+		}
+		mut base, ok := locationOf(u.Expr.Model, canon)
+		if !ok {
+			return location{}, false
+		}
+		mut slots := make([]string, 0, len(base.Slots)+1)
+		slots = append(slots, base.Slots...)
+		slots = append(slots, base.Last)
+		return location{Key: base.Key + "*", Root: base.Root, Last: "*", Slots: slots}, true
+	|:
+	}
+	return location{}, false
+}
+
+// Pre-pass over a function body. It finds
+//
+//  1. the variables whose memory can be reached through some other path than their name, so
+//     the SSA value of them can not be trusted:
+//     - the address of the variable is taken
+//     - the variable is captured by an anonymous function
+//     - the variable is passed to a mutable reference parameter, or it is the receiver of
+//     a method call (except when the receiver is behind a pointer)
+//     - the variable is the target of a reference variable (the root of its initializer). The reference
+//     variable itself is a pointer which only its own assignments change: a tracked variable when none of
+//     the other conditions hold (lowerer.trackedRef)
+//     Such variables are never tracked as SSA variables; they are memory locations.
+//  2. the memory locations of smart pointer type which are read or written (candidates of
+//     the memory keys). They must be known before the lowering begins: an operation which
+//     forgets the facts has to forget all of them, including the ones which are met later
+//     in the program text but earlier in the execution (loops).
+struct scanner {
+	escaped: map[uintptr]bool
+	anons:   []&sema::AnonFuncExpr
+	cands:   []location
+	insp:    &obj::ExprInspector
+
+	// The expressions which are candidates of the memory keys; cands is made of them by finish.
+	candExprs: []sema::Expr
+
+	// The variables which are assigned after their declaration.
+	assigned: map[uintptr]bool
+
+	// Copies of pointer variables by declaration (`a := b`): the address of a, of b.
+	copies: []varCopy
+
+	// Variable (address) -> the variable it is a copy of, resolved. See finish.
+	canon: map[uintptr]uintptr
+
+	// Canonical variable -> all the variables which are the same pointer (itself included).
+	members: map[uintptr][]uintptr
+}
+
+// The declaration `dest := src` of a pointer variable from another variable.
+struct varCopy {
+	Dest: &sema::Var
+	Src:  &sema::Var
+}
+
+impl scanner {
+	fn new(): &scanner {
+		return &scanner{
+			escaped:  make(map[uintptr]bool),
+			assigned: make(map[uintptr]bool),
+			canon:    make(map[uintptr]uintptr),
+			members:  make(map[uintptr][]uintptr),
+			insp:     obj::ExprInspector.New(),
+		}
+	}
+
+	fn escape(mut *self, mut m: sema::Expr) {
+		v := rootVar(m)
+		if v != nil {
+			self.escaped[uintptr(v)] = true
+		}
+	}
+
+	fn expr(mut *self, mut m: sema::Expr) {
+		if m == nil {
+			return
+		}
+		mut mm := m
+		mut sc := self
+		self.insp.Inspect(&mm, fn|mut e| unsafe { sc.visit(e) })
+	}
+
+	fn candidate(mut *self, mut m: sema::Expr) {
+		mut lt := locationType(m)
+		if !isSptr(lt) {
+			return
+		}
+		self.candExprs = append(self.candExprs, m)
+	}
+
+	// Marks the variable which the expression assigns to as changing.
+	fn assignTarget(mut *self, mut m: sema::Expr) {
+		mut v, ok := m.(&sema::Var)
+		if ok && v != nil {
+			self.assigned[uintptr(v)] = true
+		}
+	}
+
+	// Completes the scan: the pointer variables which are a copy of another one are resolved, and the
+	// memory key candidates are made.
+	//
+	// `a := b` (both pointers of the same type) makes a hold the same pointer as b. If neither of them is
+	// ever assigned again, and nobody can change them through another name (address taken, captured,
+	// passed to a mutable reference parameter...), they are the same pointer from the declaration of a to
+	// the end of its life, so a.f and b.f are the same memory location. The scan has seen every
+	// assignment of the function (and a variable which is captured by a closure is escaped), so nothing
+	// can change them behind this resolution. The facts of the one are then the facts of the other.
+	fn finish(mut *self) {
+		for (_, mut c) in self.copies {
+			d := uintptr(c.Dest)
+			sr := uintptr(c.Src)
+			if self.assigned[d] || self.assigned[sr] || self.escaped[d] || self.escaped[sr] {
+				continue
+			}
+			mut root := sr
+			r, ok := self.canon[sr]
+			if ok {
+				root = r
+			}
+			self.canon[d] = root
+			_, seen := self.members[root]
+			if !seen {
+				self.members[root] = append(self.members[root], root)
+			}
+			self.members[root] = append(self.members[root], d)
+		}
+		for (_, mut m) in self.candExprs {
+			mut loc, ok := locationOf(m, self.canon)
+			if ok {
+				self.cands = append(self.cands, loc)
+			}
+		}
+	}
+
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		match type *e {
+		| &sema::UnaryExpr:
+			mut u := (*e).(&sema::UnaryExpr)
+			if u.Op != nil && u.Op.ID == token::AND {
+				self.escape(u.Expr.Model)
+			}
+			self.candidate(*e)
+		| &sema::Var:
+			self.candidate(*e)
+		| &sema::StructSubIdentExpr:
+			mut s := (*e).(&sema::StructSubIdentExpr)
+			if s.Method != nil && !throughDeref(s.Expr.Model) {
+				self.escape(s.Expr.Model)
+			}
+			self.candidate(*e)
+		| &sema::AnonFuncExpr:
+			mut a := (*e).(&sema::AnonFuncExpr)
+			for _, v in a.Captured {
+				self.escaped[uintptr(v)] = true
+			}
+			self.anons = append(self.anons, a)
+		| &sema::AddrcallExpr:
+			mut a := (*e).(&sema::AddrcallExpr)
+			for (_, mut arg) in a.Args {
+				if arg != nil {
+					self.escape(arg.Model)
+				}
+			}
+		| &sema::FuncCallExpr:
+			mut fc := (*e).(&sema::FuncCallExpr)
+			self.call(fc)
+		|:
+		}
+	}
+
+	fn call(mut *self, mut fc: &sema::FuncCallExpr) {
+		if fc.Func == nil {
+			for (_, mut a) in fc.Args {
+				self.escape(a)
+			}
+		} else {
+			for (i, mut a) in fc.Args {
+				if i >= len(fc.Func.Params) {
+					self.escape(a)
+					continue
+				}
+				const mask = ast::F_MUTABLE | ast::F_REFERENCE
+				if fc.Func.Params[i].Decl.AST.Flags&mask == mask {
+					self.escape(a)
+				}
+			}
+		}
+		if fc.Handler != nil {
+			self.scope(fc.Handler)
+		}
+	}
+
+	fn value(mut *self, mut v: &sema::Value) {
+		if v != nil {
+			self.expr(v.Model)
+		}
+	}
+
+	// Records the declaration of a smart pointer variable from another variable of the same type.
+	//
+	// Both must be variables whose value can change only by an assignment which the scan sees: a local
+	// variable (a parameter and the receiver included, not a global: every call may assign a global,
+	// after which the copy still holds the old pointer), which is not a reference (another name of memory
+	// which is not known; a reference variable is a raw pointer anyway). The same conditions as
+	// lowerer.private; a variable which is captured, address-taken or passed to a mutable reference
+	// parameter is rejected by finish (escaped), one which is assigned too (assigned).
+	fn copyDecl(mut *self, mut v: &sema::Var) {
+		if v.Type == nil || v.Scope == nil || v.AST.Flags&(ast::F_REFERENCE|ast::F_CONST) != 0 || v.Value == nil || !v.IsInitialized() {
+			return
+		}
+		if v.Type.Sptr() == nil {
+			return
+		}
+		mut src, ok := v.Value.Model.(&sema::Var)
+		if !ok || src == nil || src.Type == nil || src.Scope == nil || src.AST.Flags&(ast::F_REFERENCE|ast::F_CONST) != 0 || !src.Type.Equal(v.Type) {
+			return
+		}
+		self.copies = append(self.copies, varCopy{Dest: v, Src: src})
+	}
+
+	fn scope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		for (_, mut st) in s.Stmts {
+			self.stmt(st)
+		}
+	}
+
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		match type st {
+		| &sema::Scope:
+			self.scope(st.(&sema::Scope))
+		| &sema::Var:
+			mut v := st.(&sema::Var)
+			// The declared variable is a location too.
+			if v.Scope != nil {
+				self.candidate(v)
+			}
+			if v.Value != nil {
+				self.value(v.Value)
+				if v.AST.Flags&ast::F_REFERENCE != 0 {
+					// The memory which the reference variable points to is reachable through it. The
+					// variable itself is a pointer which only its own assignments (nil) change, unless its
+					// address is taken or it is captured (escaped by the other rules of the scan): it stays
+					// a tracked variable (lowerer.trackedRef). When it is initialized from another
+					// variable, the root of the value escapes, which makes a reference variable which
+					// is the source untracked.
+					self.escape(v.Value.Model)
+				}
+				self.copyDecl(v)
+			}
+		| &sema::Value:
+			self.value(st.(&sema::Value))
+		| &sema::Conditional:
+			mut c := st.(&sema::Conditional)
+			for (_, mut e) in c.Elifs {
+				if e == nil {
+					continue
+				}
+				self.expr(e.Expr)
+				self.scope(e.Scope)
+			}
+			if c.Default != nil {
+				self.scope(c.Default.Scope)
+			}
+		| &sema::InfIter:
+			self.scope(st.(&sema::InfIter).Scope)
+		| &sema::WhileIter:
+			mut w := st.(&sema::WhileIter)
+			self.expr(w.Expr)
+			if w.Next != nil {
+				self.stmt(w.Next)
+			}
+			self.scope(w.Scope)
+		| &sema::RangeIter:
+			mut r := st.(&sema::RangeIter)
+			self.value(r.Expr)
+			if r.KeyA != nil {
+				self.candidate(r.KeyA)
+			}
+			if r.KeyB != nil {
+				self.candidate(r.KeyB)
+			}
+			self.scope(r.Scope)
+		| &sema::Postfix:
+			self.expr(st.(&sema::Postfix).Expr)
+		| &sema::Assign:
+			mut a := st.(&sema::Assign)
+			self.assignTarget(a.Left.Model)
+			self.expr(a.Left.Model)
+			self.expr(a.Right.Model)
+		| &sema::MultiAssign:
+			mut a := st.(&sema::MultiAssign)
+			for (_, mut d) in a.Decls {
+				if d != nil {
+					self.candidate(d)
+				}
+			}
+			for (_, mut l) in a.Left {
+				if l != nil {
+					self.assignTarget(l.Model)
+				}
+				self.value(l)
+			}
+			self.expr(a.Right)
+		| &sema::Match:
+			mut m := st.(&sema::Match)
+			self.value(m.Expr)
+			for (_, mut c) in m.Cases {
+				for (_, mut e) in c.Exprs {
+					self.value(e)
+				}
+				self.scope(c.Scope)
+			}
+			if m.Default != nil {
+				self.scope(m.Default.Scope)
+			}
+		| &sema::Select:
+			mut s := st.(&sema::Select)
+			for (_, mut c) in s.Cases {
+				if c.Stmt != nil {
+					self.stmt(c.Stmt)
+				}
+				self.scope(c.Scope)
+			}
+			if s.Default != nil {
+				self.scope(s.Default.Scope)
+			}
+		| &sema::Return:
+			self.expr(st.(&sema::Return).Expr)
+		| &sema::Use:
+			self.value(st.(&sema::Use).Value)
+		| &sema::Throw:
+			self.value(st.(&sema::Throw).Error)
+		|:
+		}
+	}
+}

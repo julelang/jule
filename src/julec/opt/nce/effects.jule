@@ -1,0 +1,118 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/constant"
+use "std/jule/sema"
+
+// Memory effects of expressions.
+//
+// The analysis tracks the nilness of the smart pointers which live in memory, not in a local
+// variable that nobody else can reach: struct fields, targets of pointers, globals, captured or
+// address-taken variables. Such a location is a "memory key" (see lower.jule). The facts about
+// the keys are forgotten ("clobber") by every operation which may overwrite a pointer slot:
+//
+//   - an operation which runs code which is not seen (a call, a channel operation, a backend
+//     emit...), or
+//   - a store of a value of a non-scalar type into memory which can be reachable by another
+//     name: the elements of a slice (append, copy, clear), a field, a dereference...
+//
+// A store of a scalar type (integer, float, bool...) can never overwrite a pointer slot. Type
+// punning through unsafe code is not modeled: every unsafe scope is treated as an unknown effect
+// (lowerer.unsafeDepth).
+//
+// This file classifies the expression nodes. It is the single place which decides it, both for the
+// order of the evaluation (hasCall) and for the effect itself (lowerer.effect): the evaluation
+// order of the parts of an expression is unspecified in the generated code, so a statement
+// which contains such a node can not trust any fact which lives in memory at all.
+//
+// To add a node (for example a new builtin):
+//
+//  1. Add it to the match in nodeEffect. The default case is "may write", which is always sound.
+//  2. If it can not write memory, or writes only scalars, return effNone for it; say why in a comment.
+//  3. If it is lowered by lowerer.expr, make sure to call lowerer.effect for it after its operands.
+//  4. Add a negative test under tests/nce (a retained check after the operation) and a positive one
+//     if the node is declared to be effect free.
+
+// The effects of a node.
+const effNone = 0  // Does not change the tracked memory.
+const effWrite = 1 // May change it: all the memory facts must be forgotten.
+
+// Returns the effect of the node itself, the effects of the operands are not included.
+fn nodeEffect(mut m: sema::Expr): int {
+	match type m {
+		// Pure: they only read, compute or allocate fresh memory.
+		//
+		// Print and println are NOT in this list: formatting a value may call user code
+		// (a Str method), which is a call.
+	| &sema::Type
+	| &sema::FuncIns
+	| &sema::StructIns
+	| &sema::BinaryExpr
+	| &sema::UnaryExpr
+	| &sema::StructLitExpr
+	| &sema::AllocStructLitExpr
+	| &sema::CastingExpr
+	| &sema::SliceExpr
+	| &sema::IndexingExpr
+	| &sema::AnonFuncExpr
+	| &sema::MapExpr
+	| &sema::SlicingExpr
+	| &sema::TraitSubIdentExpr
+	| &sema::StructSubIdentExpr
+	| &sema::StructStaticIdentExpr
+	| &sema::ArrayExpr
+	| &sema::TupleExpr
+	| &sema::BuiltinNewCallExpr
+	| &sema::BuiltinMakeCallExpr
+	| &sema::BuiltinLenCallExpr
+	| &sema::BuiltinCapCallExpr
+	| &sema::BuiltinRealCallExpr
+	| &sema::BuiltinImagCallExpr
+	| &sema::BuiltinCmplxCallExpr
+	| &sema::SizeofExpr
+	| &sema::AlignofExpr
+	| &sema::OffsetofExpr
+	| &sema::RuneExpr
+	| &sema::Var
+	| &constant::Const:
+		return effNone
+		// The elements of the destination slice are overwritten (append writes after
+		// its length, into the backing array of the destination when the capacity is enough, so
+		// the other slices and pointers which share the array observe it).
+	| &sema::BuiltinAppendCallExpr:
+		return sliceElemEffect(m.(&sema::BuiltinAppendCallExpr).Dest)
+	| &sema::BuiltinCopyCallExpr:
+		return sliceElemEffect(m.(&sema::BuiltinCopyCallExpr).Dest)
+	| &sema::BuiltinClearCallExpr:
+		return sliceElemEffect(m.(&sema::BuiltinClearCallExpr).Value)
+		// A map is a separate heap object whose contents are not a memory location of the analysis
+		// (no key refers into a map), so it can not hold a tracked pointer.
+	| &sema::BuiltinDeleteCallExpr:
+		return effNone
+		// Everything else: calls, channel operations, close, future/ready (coroutine suspension), backend
+		// code, panic, type assertion, print... and any node added later.
+	|:
+		return effWrite
+	}
+}
+
+// Effect of a builtin which overwrites the elements of the slice (or map) value.
+fn sliceElemEffect(mut v: &sema::Value): int {
+	if v == nil || v.Type == nil {
+		return effWrite
+	}
+	mut t := v.Type
+	if t.Map() != nil {
+		// clear(map): see BuiltinDeleteCallExpr.
+		return effNone
+	}
+	mut s := t.Slice()
+	if s == nil {
+		return effWrite
+	}
+	if isScalarType(s.Value) {
+		return effNone
+	}
+	return effWrite
+}

@@ -1,0 +1,207 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Dominator tree of a CFG, with dominance frontiers.
+//
+// Immediate dominators are computed with the iterative algorithm of
+// Cooper, Harvey and Kennedy ("A Simple, Fast Dominance Algorithm"), which works
+// on the reverse postorder and is fast on the CFG shapes of real programs.
+// Dominance frontiers use the same paper's runner-based formulation.
+//
+// Unreachable blocks are not part of the tree: they have no immediate
+// dominator, are not dominated by anything and do not dominate anything.
+struct DomTree {
+	mut cfg: &CFG
+
+	// Immediate dominator of each block. It is -1 for the entry block
+	// and for the unreachable blocks.
+	Idom: []int
+
+	// Reachable blocks in reverse postorder.
+	RPO: []int
+
+	// Index of each block in RPO, -1 for unreachable blocks.
+	RPONum: []int
+
+	// Children of each block in the dominator tree.
+	Children: [][]int
+
+	// Dominance frontier of each block, without duplicates.
+	DF: [][]int
+
+	// Preorder and postorder numbers of the dominator tree for
+	// constant-time dominance queries.
+	pre:  []int
+	post: []int
+}
+
+impl DomTree {
+	// Builds the dominator tree and the dominance frontiers of the cfg.
+	fn Build(mut cfg: &CFG): &DomTree {
+		n := len(cfg.Blocks)
+		mut d := &DomTree{
+			cfg:      cfg,
+			Idom:     make([]int, n),
+			RPONum:   make([]int, n),
+			Children: make([][]int, n),
+			DF:       make([][]int, n),
+			pre:      make([]int, n),
+			post:     make([]int, n),
+		}
+		for i in d.Idom {
+			d.Idom[i] = -1
+			d.RPONum[i] = -1
+		}
+		d.RPO = cfg.ReversePostorder()
+		for i, b in d.RPO {
+			d.RPONum[b] = i
+		}
+		if len(d.RPO) == 0 {
+			return d
+		}
+
+		// Iterative fixed-point; the entry is temporarily its own dominator.
+		d.Idom[cfg.Entry] = cfg.Entry
+		mut changed := true
+		for changed {
+			changed = false
+			mut i := 1
+			for i < len(d.RPO); i++ {
+				b := d.RPO[i]
+				mut newIdom := -1
+				for _, p in cfg.Blocks[b].Preds {
+					if d.RPONum[p] == -1 || d.Idom[p] == -1 {
+						continue
+					}
+					if newIdom == -1 {
+						newIdom = p
+					} else {
+						newIdom = d.intersect(p, newIdom)
+					}
+				}
+				if newIdom != d.Idom[b] {
+					d.Idom[b] = newIdom
+					changed = true
+				}
+			}
+		}
+		d.Idom[cfg.Entry] = -1
+
+		for _, b in d.RPO {
+			if d.Idom[b] != -1 {
+				d.Children[d.Idom[b]] = append(d.Children[d.Idom[b]], b)
+			}
+		}
+		d.number()
+		d.frontiers()
+		return d
+	}
+
+	fn intersect(*self, mut a: int, mut b: int): int {
+		for a != b {
+			for self.RPONum[a] > self.RPONum[b] {
+				a = self.Idom[a]
+			}
+			for self.RPONum[b] > self.RPONum[a] {
+				b = self.Idom[b]
+			}
+		}
+		return a
+	}
+
+	// Assigns preorder/postorder numbers using iterative DFS on the tree.
+	fn number(mut *self) {
+		mut counter := 0
+		mut stack := make([]int, 0, 16)
+		mut next := make([]int, len(self.pre))
+		stack = append(stack, self.cfg.Entry)
+		self.pre[self.cfg.Entry] = counter
+		counter++
+		for len(stack) > 0 {
+			b := stack[len(stack)-1]
+			if next[b] < len(self.Children[b]) {
+				c := self.Children[b][next[b]]
+				next[b]++
+				self.pre[c] = counter
+				counter++
+				stack = append(stack, c)
+				continue
+			}
+			self.post[b] = counter
+			counter++
+			stack = stack[:len(stack)-1]
+		}
+	}
+
+	fn frontiers(mut *self) {
+		for _, b in self.RPO {
+			preds := self.cfg.Blocks[b].Preds
+			if len(preds) < 2 {
+				continue
+			}
+			for _, p in preds {
+				if self.RPONum[p] == -1 {
+					continue
+				}
+				mut runner := p
+				for runner != self.Idom[b] && runner != -1 {
+					df := self.DF[runner]
+					if len(df) == 0 || df[len(df)-1] != b {
+						self.DF[runner] = append(self.DF[runner], b)
+					}
+					runner = self.Idom[runner]
+				}
+			}
+		}
+	}
+
+	// Reports whether block a dominates block b.
+	// Every reachable block dominates itself.
+	fn Dominates(*self, a: int, b: int): bool {
+		if a < 0 || b < 0 || self.RPONum[a] == -1 || self.RPONum[b] == -1 {
+			return false
+		}
+		return self.pre[a] <= self.pre[b] && self.post[b] <= self.post[a]
+	}
+
+	// Reports whether block a strictly dominates block b.
+	fn StrictlyDominates(*self, a: int, b: int): bool {
+		return a != b && self.Dominates(a, b)
+	}
+
+	// Reports whether the block is reachable from the entry block.
+	fn Reachable(*self, b: int): bool { return self.RPONum[b] != -1 }
+
+	// Returns the iterated dominance frontier of the given set of blocks.
+	// This is the set of blocks where phi values are required for
+	// a variable which is defined exactly in the given blocks.
+	fn IteratedFrontier(*self, defs: []int): []int {
+		mut result := make([]int, 0, 8)
+		mut inResult := make([]bool, len(self.DF))
+		mut queued := make([]bool, len(self.DF))
+		mut work := make([]int, 0, len(defs))
+		for _, b in defs {
+			if !queued[b] {
+				queued[b] = true
+				work = append(work, b)
+			}
+		}
+		for len(work) > 0 {
+			b := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, f in self.DF[b] {
+				if inResult[f] {
+					continue
+				}
+				inResult[f] = true
+				result = append(result, f)
+				if !queued[f] {
+					queued[f] = true
+					work = append(work, f)
+				}
+			}
+		}
+		return result
+	}
+}

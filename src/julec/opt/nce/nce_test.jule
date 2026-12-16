@@ -1,0 +1,307 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+use "std/testing"
+
+// ---- lattice ----
+
+fn allStates(): []int { return [Bottom, Nil, NonNil, Maybe] }
+
+// Reports whether a is below or equal to b in the lattice (inclusion of the bit sets).
+fn leq(a: int, b: int): bool { return a|b == b }
+
+#test
+fn testJoinMeet(t: &testing::T) {
+	t.Assert(join(Nil, NonNil) == Maybe, "nil u non-nil")
+	t.Assert(join(Bottom, Nil) == Nil, "bottom is the unit of join")
+	t.Assert(meet(Maybe, NonNil) == NonNil, "meet with top")
+	t.Assert(meet(Nil, NonNil) == Bottom, "disjoint states")
+	for _, a in allStates() {
+		for _, b in allStates() {
+			t.Assert(join(a, b) == join(b, a), "join is commutative")
+			t.Assert(meet(a, b) == meet(b, a), "meet is commutative")
+			t.Assert(leq(a, join(a, b)), "join is an upper bound")
+			t.Assert(leq(meet(a, b), a), "meet is a lower bound")
+		}
+	}
+}
+
+#test
+fn testRefine(t: &testing::T) {
+	// p == other.
+	t.Assert(refineEq(Maybe, NonNil) == NonNil, "equal to non-nil")
+	t.Assert(refineEq(Maybe, Nil) == Nil, "equal to nil")
+	t.Assert(refineEq(Maybe, Maybe) == Maybe, "equal to unknown")
+	t.Assert(refineEq(NonNil, Nil) == Bottom, "contradiction")
+	// p != other: only the comparison with nil says something.
+	t.Assert(refineNe(Maybe, Nil) == NonNil, "not equal to nil")
+	t.Assert(refineNe(Maybe, NonNil) == Maybe, "not equal to non-nil: p may be nil")
+	t.Assert(refineNe(Maybe, Maybe) == Maybe, "not equal to unknown")
+	t.Assert(refineNe(Nil, Nil) == Bottom, "nil != nil is impossible")
+	t.Assert(refineNe(Maybe, Bottom) == Bottom, "other has no value yet")
+	t.Assert(negateRel(RelEQ) == RelNE && negateRel(RelNE) == RelEQ, "negation")
+	// Refinement never grows the state and is monotone in both operands.
+	for _, p in allStates() {
+		for _, o in allStates() {
+			t.Assert(leq(refineEq(p, o), p), "eq narrows")
+			t.Assert(leq(refineNe(p, o), p), "ne narrows")
+			for _, p2 in allStates() {
+				for _, o2 in allStates() {
+					if leq(p, p2) && leq(o, o2) {
+						t.Assert(leq(refineEq(p, o), refineEq(p2, o2)), "eq is monotone")
+						t.Assert(leq(refineNe(p, o), refineNe(p2, o2)), "ne is monotone")
+					}
+				}
+			}
+		}
+	}
+}
+
+// ---- solver on hand-built functions ----
+
+// The function: entry -> head; head branches to the NE edge (p != nil) and the EQ edge.
+struct diamond {
+	f:      &ssa::Func
+	siteNE: int
+	siteEQ: int
+}
+
+fn buildDiamond(initial: int): &diamond {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	head := f.CFG.NewBlock()
+	ne := f.CFG.NewBlock()
+	eq := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, head)
+	f.CFG.AddEdge(head, ne)
+	f.CFG.AddEdge(head, eq)
+	p := f.NewVar()
+	mut v := 0
+	match initial {
+	| Nil:
+		v = f.Emit(entry, OpNilC)
+	| NonNil:
+		v = f.Emit(entry, OpNonNilC)
+	|:
+		v = f.Emit(entry, ssa::OpUnknown)
+	}
+	f.EmitStore(entry, p, v)
+	lp := f.EmitLoad(head, p)
+	n := f.Emit(head, OpNilC)
+	f.EmitPiVar(ne, p, RelNE, n)
+	f.EmitPiVar(eq, p, RelEQ, n)
+	_ = lp
+	xne := f.EmitLoad(ne, p)
+	xeq := f.EmitLoad(eq, p)
+	sne := f.Emit(ne, OpSite, xne)
+	seq := f.Emit(eq, OpSite, xeq)
+	return &diamond{f: f, siteNE: sne, siteEQ: seq}
+}
+
+fn solveFor(mut d: &diamond): &solver {
+	ssa::Construct(d.f)
+	mut s := solver.new(d.f)
+	_ = s.solve()
+	return s
+}
+
+#test
+fn testBranchRefinement(t: &testing::T) {
+	mut d := buildDiamond(Maybe)
+	s := solveFor(d)
+	t.Assert(s.siteSafe(d.f.Values[d.siteNE]), "p != nil: the site is proven")
+	t.Assert(!s.siteSafe(d.f.Values[d.siteEQ]), "p == nil: the site is not proven")
+}
+
+#test
+fn testRefinementOfKnownValues(t: &testing::T) {
+	// The input is known not to be nil: the nil branch is impossible (Bottom), the site there is
+	// not a proof (Bottom is not NonNil) and the other one is proven.
+	mut d := buildDiamond(NonNil)
+	mut s := solveFor(d)
+	t.Assert(s.siteSafe(d.f.Values[d.siteNE]), "known non-nil, ne edge")
+	t.Assert(!s.siteSafe(d.f.Values[d.siteEQ]), "an unreachable site is never reported as safe")
+	// The input is nil: the ne edge is unreachable.
+	d = buildDiamond(Nil)
+	s = solveFor(d)
+	t.Assert(!s.siteSafe(d.f.Values[d.siteNE]), "known nil, ne edge")
+	t.Assert(!s.siteSafe(d.f.Values[d.siteEQ]), "known nil, eq edge")
+}
+
+// A loop: the variable is NonNil at the entry and is assigned the value `back` in the loop.
+fn loopSite(back: int): (&ssa::Func, int) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	head := f.CFG.NewBlock()
+	body := f.CFG.NewBlock()
+	exit := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, head)
+	f.CFG.AddEdge(head, body)
+	f.CFG.AddEdge(head, exit)
+	f.CFG.AddEdge(body, head)
+	p := f.NewVar()
+	f.EmitStore(entry, p, f.Emit(entry, OpNonNilC))
+	x := f.EmitLoad(head, p)
+	site := f.Emit(head, OpSite, x)
+	mut v := 0
+	match back {
+	| Nil:
+		v = f.Emit(body, OpNilC)
+	| NonNil:
+		v = f.Emit(body, OpNonNilC)
+	|:
+		v = f.Emit(body, ssa::OpUnknown)
+	}
+	f.EmitStore(body, p, v)
+	return f, site
+}
+
+#test
+fn testLoopPhi(t: &testing::T) {
+	mut f, mut site := loopSite(NonNil)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(s.siteSafe(f.Values[site]), "non-nil at the entry and on the back edge")
+	f, site = loopSite(Nil)
+	ssa::Construct(f)
+	s = solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site]), "the back edge brings nil")
+	f, site = loopSite(Maybe)
+	ssa::Construct(f)
+	s = solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site]), "the back edge brings an unknown value")
+}
+
+#test
+fn testBudget(t: &testing::T) {
+	mut f, site := loopSite(NonNil)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	s.budget = 1
+	t.Assert(!s.solve(), "an exhausted budget is reported")
+	t.Assert(s.failed, "and remembered")
+	// The caller discards the result: the state of the site is not a proof.
+	_ = site
+}
+
+#test
+fn testUnknownOperationsAreMaybe(t: &testing::T) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	// An operation the solver does not know.
+	v := f.Emit(entry, ssa::OpUserBase+1000)
+	site := f.Emit(entry, OpSite, v)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site]), "an unknown operation is Maybe")
+}
+
+#test
+fn testPhiOfAllNonNil(t: &testing::T) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	a := f.CFG.NewBlock()
+	b := f.CFG.NewBlock()
+	join := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, a)
+	f.CFG.AddEdge(entry, b)
+	f.CFG.AddEdge(a, join)
+	f.CFG.AddEdge(b, join)
+	p := f.NewVar()
+	f.EmitStore(a, p, f.Emit(a, OpNonNilC))
+	f.EmitStore(b, p, f.Emit(b, OpNonNilC))
+	x := f.EmitLoad(join, p)
+	site := f.Emit(join, OpSite, x)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(s.siteSafe(f.Values[site]), "all the incoming values are non-nil")
+}
+
+// ---- the refinement which a successful dereference gives (lower.jule, flushFacts) ----
+
+// p is unknown; a site checks it; the lowerer refines the variable after the statement (a Pi: p != nil);
+// then another site reads the variable (again), and after that an optional store of an unknown value.
+fn afterDeref(store: bool): (&ssa::Func, int, int, int) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	p := f.NewVar()
+	f.EmitStore(entry, p, f.Emit(entry, ssa::OpUnknown))
+	x1 := f.EmitLoad(entry, p)
+	site1 := f.Emit(entry, OpSite, x1)
+	f.EmitPiVar(entry, p, RelNE, f.Emit(entry, OpNilC))
+	x2 := f.EmitLoad(entry, p)
+	site2 := f.Emit(entry, OpSite, x2)
+	if store {
+		f.EmitStore(entry, p, f.Emit(entry, ssa::OpUnknown))
+	}
+	x3 := f.EmitLoad(entry, p)
+	site3 := f.Emit(entry, OpSite, x3)
+	return f, site1, site2, site3
+}
+
+#test
+fn testRefinementAfterDeref(t: &testing::T) {
+	mut f, mut site1, mut site2, mut site3 := afterDeref(false)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site1]), "the first access has the check: nothing is known before it")
+	t.Assert(s.siteSafe(f.Values[site2]), "the second access is after the refinement")
+	t.Assert(s.siteSafe(f.Values[site3]), "and so is every later one while nothing is stored")
+	f, site1, site2, site3 = afterDeref(true)
+	ssa::Construct(f)
+	s = solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site1]), "first access")
+	t.Assert(s.siteSafe(f.Values[site2]), "second access")
+	t.Assert(!s.siteSafe(f.Values[site3]), "a store of an unknown value forgets the fact")
+}
+
+// The refinement is on one branch only, or on both of them.
+fn refinedBranches(left: bool, right: bool): (&ssa::Func, int) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	a := f.CFG.NewBlock()
+	b := f.CFG.NewBlock()
+	join := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, a)
+	f.CFG.AddEdge(entry, b)
+	f.CFG.AddEdge(a, join)
+	f.CFG.AddEdge(b, join)
+	p := f.NewVar()
+	f.EmitStore(entry, p, f.Emit(entry, ssa::OpUnknown))
+	if left {
+		f.EmitPiVar(a, p, RelNE, f.Emit(a, OpNilC))
+	}
+	if right {
+		f.EmitPiVar(b, p, RelNE, f.Emit(b, OpNilC))
+	}
+	site := f.Emit(join, OpSite, f.EmitLoad(join, p))
+	return f, site
+}
+
+#test
+fn testRefinementOnBranches(t: &testing::T) {
+	mut f, mut site := refinedBranches(true, true)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(s.siteSafe(f.Values[site]), "refined on every incoming path")
+	f, site = refinedBranches(true, false)
+	ssa::Construct(f)
+	s = solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site]), "refined on one path only")
+	f, site = refinedBranches(false, false)
+	ssa::Construct(f)
+	s = solver.new(f)
+	t.Assert(s.solve(), "completes")
+	t.Assert(!s.siteSafe(f.Values[site]), "refined on no path")
+}

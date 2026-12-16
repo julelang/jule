@@ -1,0 +1,67 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Abstract domain of the nil check elimination: nilness of smart pointer values.
+//
+// The domain is the powerset of {nil, non-nil}, ordered by inclusion and encoded as a bit set:
+//
+//	Bottom (0)  no value, the value is never computed (unreachable code)
+//	Nil    (1)  the value is always the nil pointer
+//	NonNil (2)  the value is never the nil pointer
+//	Maybe  (3)  nothing is known
+//
+// Join (the merge of paths, phi) is the union (bitwise or). Meet (the intersection, used by the
+// refinements of the branch conditions) is the bitwise and. The lattice is finite and has height 2,
+// so every monotone iteration terminates without widening.
+//
+// A nil check can be removed only for a use whose operand is exactly NonNil. Bottom is NOT enough:
+// a value which never got a state is not a proof.
+const (
+	Bottom: int = 0
+	Nil:    int = 1
+	NonNil: int = 2
+	Maybe:  int = 3
+)
+
+// Relations of the refinement (pi) nodes, stored in the Aux of OpPi.
+const (
+	// The refined pointer is equal to the other one.
+	RelEQ: i64 = 1
+
+	// The refined pointer is not equal to the other one.
+	RelNE: i64 = 2
+)
+
+// Returns the join of two states: the state of a value which is either of them.
+fn join(a: int, b: int): int { return a | b }
+
+// Returns the meet of two states: the state of a value which is both of them.
+fn meet(a: int, b: int): int { return a & b }
+
+// Returns the state of the pointer p after the branch where p == other holds.
+// Equal pointers have the same nilness: the state is restricted to the states of other.
+fn refineEq(p: int, other: int): int { return p & other }
+
+// Returns the state of the pointer p after the branch where p != other holds.
+//
+// The only conclusion is possible when the other pointer is exactly nil: then p is not nil.
+// If other is not nil, p may still be nil (nil != non-nil), and if other is unknown nothing follows.
+// Bottom is propagated: the other pointer has no value yet (monotonicity of the iteration).
+fn refineNe(p: int, other: int): int {
+	if other == Bottom {
+		return Bottom
+	}
+	if other == Nil {
+		return p & NonNil
+	}
+	return p
+}
+
+// Returns the negated relation.
+fn negateRel(rel: i64): i64 {
+	if rel == RelEQ {
+		return RelNE
+	}
+	return RelEQ
+}

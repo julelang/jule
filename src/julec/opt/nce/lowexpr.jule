@@ -1,0 +1,344 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "julec/opt/ssa"
+use "std/jule/constant"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Reports whether the expression contains something which may change the tracked memory
+// (see nodeEffect) in an unspecified order relative to the other parts of the expression.
+fn hasCall(mut insp: &obj::ExprInspector, mut m: sema::Expr): bool {
+	if m == nil {
+		return false
+	}
+	mut cf := &callFinder{}
+	mut mm := m
+	insp.Inspect(&mm, fn|mut e| unsafe { cf.visit(e) })
+	return cf.found
+}
+
+struct callFinder {
+	found: bool
+}
+
+impl callFinder {
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		if nodeEffect(*e) != effNone {
+			self.found = true
+		}
+	}
+}
+
+impl lowerer {
+	// Lowers the value. Returns the pointer value of it, or -1 if the expression has none.
+	fn value(mut *self, mut v: &sema::Value): int {
+		if v == nil {
+			return -1
+		}
+		return self.expr(v.Model)
+	}
+
+	// Evaluates a boolean expression for its value: only effects and the short circuit
+	// control flow are modeled.
+	fn valueCond(mut *self, mut m: sema::Expr) {
+		tb := self.newBlock()
+		fb := self.newBlock()
+		merge := self.newBlock()
+		self.cond(m, tb, fb)
+		self.cur = tb
+		self.jump(merge)
+		self.cur = fb
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	// Applies the memory effect of the node (nodeEffect), after its operands were lowered.
+	fn effect(mut *self, mut m: sema::Expr) {
+		if nodeEffect(m) != effNone {
+			self.ensure()
+			self.clobber()
+		}
+	}
+
+	// Lowers the expression. Returns the value which is its pointer value when it is a smart
+	// pointer, otherwise the result must not be used. -1 is returned for the expressions
+	// which have no pointer value. Every expression which is not understood is unknown.
+	//
+	// The operands are lowered in the order of the evaluation which the generated code has,
+	// as far as it is specified: an operand which can not be ordered is protected by noMem.
+	fn expr(mut *self, mut m: sema::Expr): int {
+		if m == nil {
+			return -1
+		}
+		match type m {
+		| &constant::Const:
+			mut c := m.(&constant::Const)
+			if c.IsNil() {
+				return self.emit(OpNilC)
+			}
+			return -1
+		| &sema::Var:
+			mut v := m.(&sema::Var)
+			if self.trackedRef(v) {
+				return self.load(self.varOf(v))
+			}
+			if !isSptr(v.Type) {
+				return -1
+			}
+			if self.tracked(v) {
+				return self.load(self.varOf(v))
+			}
+			return self.readLocation(m)
+		| &sema::BinaryExpr:
+			mut b := m.(&sema::BinaryExpr)
+			tok := b.Op.ID
+			if tok == token::LAND || tok == token::LOR {
+				self.valueCond(b)
+				return -1
+			}
+			self.expr(b.Left.Model)
+			self.expr(b.Right.Model)
+			return -1
+		| &sema::UnaryExpr:
+			return self.unary(m.(&sema::UnaryExpr))
+		| &sema::CastingExpr:
+			mut c := m.(&sema::CastingExpr)
+			v := self.value(c.Expr)
+			if !isSptr(c.Type) {
+				return -1
+			}
+			if lowerer.isNilModel(c.Expr.Model) {
+				return self.emit(OpNilC)
+			}
+			// A cast which does not change the type does not change the pointer.
+			// Casts between the pointer types may reinterpret it, so they are unknown.
+			if v >= 0 && isSptr(c.Expr.Type) && c.Expr.Type.Equal(c.Type) {
+				return v
+			}
+			return self.unknown()
+		| &sema::IndexingExpr:
+			mut ix := m.(&sema::IndexingExpr)
+			self.value(ix.Expr)
+			self.value(ix.Index)
+			return self.unknown()
+		| &sema::SlicingExpr:
+			mut s := m.(&sema::SlicingExpr)
+			self.value(s.Expr)
+			self.expr(s.Left)
+			self.expr(s.Right)
+			self.expr(s.Cap)
+			return -1
+		| &sema::StructSubIdentExpr:
+			mut s := m.(&sema::StructSubIdentExpr)
+			if s.Method != nil {
+				self.receiver(s)
+				return -1
+			}
+			self.value(s.Expr)
+			if s.Field != nil && isSptr(s.Field.Type) {
+				return self.readLocation(m)
+			}
+			return -1
+		| &sema::FuncCallExpr:
+			self.call(m.(&sema::FuncCallExpr))
+			return self.unknown()
+		| &sema::BuiltinLenCallExpr:
+			self.value(m.(&sema::BuiltinLenCallExpr).Expr)
+			return -1
+		| &sema::BuiltinCapCallExpr:
+			self.value(m.(&sema::BuiltinCapCallExpr).Expr)
+			return -1
+		| &sema::BuiltinMakeCallExpr:
+			mut b := m.(&sema::BuiltinMakeCallExpr)
+			self.value(b.Len)
+			self.value(b.Cap)
+			return -1
+		| &sema::BuiltinAppendCallExpr:
+			mut b := m.(&sema::BuiltinAppendCallExpr)
+			self.value(b.Dest)
+			self.value(b.Elements)
+			// The elements are written into the backing array of the destination
+			// (when the capacity is enough), after the operands are evaluated.
+			self.effect(m)
+			return -1
+		| &sema::BuiltinCopyCallExpr:
+			mut b := m.(&sema::BuiltinCopyCallExpr)
+			self.value(b.Dest)
+			self.value(b.Src)
+			self.effect(m)
+			return -1
+		| &sema::BuiltinClearCallExpr:
+			self.value(m.(&sema::BuiltinClearCallExpr).Value)
+			self.effect(m)
+			return -1
+		| &sema::BuiltinDeleteCallExpr:
+			mut b := m.(&sema::BuiltinDeleteCallExpr)
+			self.value(b.Dest)
+			self.value(b.Key)
+			self.effect(m)
+			return -1
+		| &sema::SliceExpr:
+			for (_, mut e) in m.(&sema::SliceExpr).Elems {
+				self.value(e)
+			}
+			return -1
+		| &sema::ArrayExpr:
+			for (_, mut e) in m.(&sema::ArrayExpr).Elems {
+				self.value(e)
+			}
+			return -1
+		| &sema::TupleExpr:
+			for (_, mut e) in m.(&sema::TupleExpr).Values {
+				self.value(e)
+			}
+			return -1
+		| &sema::StructLitExpr:
+			for (_, mut a) in m.(&sema::StructLitExpr).Args {
+				self.value(a.Expr)
+			}
+			return -1
+		| &sema::AllocStructLitExpr:
+			for (_, mut a) in m.(&sema::AllocStructLitExpr).Lit.Args {
+				self.value(a.Expr)
+			}
+			// A fresh allocation.
+			return self.emit(OpNonNilC)
+		| &sema::MapExpr:
+			for (_, mut e) in m.(&sema::MapExpr).Entries {
+				self.expr(e.Key)
+				self.expr(e.Value)
+			}
+			return -1
+		| &sema::BuiltinNewCallExpr:
+			self.expr(m.(&sema::BuiltinNewCallExpr).Init)
+			// A fresh allocation.
+			return self.emit(OpNonNilC)
+		| &sema::AnonFuncExpr
+		| &sema::Type
+		| &sema::FuncIns
+		| &sema::StructIns
+		| &sema::SizeofExpr
+		| &sema::AlignofExpr
+		| &sema::OffsetofExpr
+		| &sema::RuneExpr:
+			return -1
+		| &sema::BuiltinPanicCallExpr:
+			self.expr(m.(&sema::BuiltinPanicCallExpr).Expr)
+			self.cur = -1
+			return -1
+		|:
+		}
+		// Not modeled: it may do anything. The operands are not lowered either, so the
+		// dereferences in them are never reported as safe.
+		self.ensure()
+		self.clobber()
+		return self.unknown()
+	}
+
+	// Lowers the selection of a method (the callee of a call). The receiver is an implicit dereference `(*p).m`
+	// when `p` is a pointer, but the generated code checks the pointer for it only if `p` is a smart pointer and
+	// the method does not take a smart pointer (`*self`: the call passes the object). A method with `&self` gets
+	// the smart pointer itself, and a reference variable is passed as it is: there is no check, so the nil
+	// pointer can pass and nothing is learned from it (see unary).
+	fn receiver(mut *self, mut s: &sema::StructSubIdentExpr) {
+		mut u, ok := s.Expr.Model.(&sema::UnaryExpr)
+		if ok && u != nil && u.Op != nil && u.Op.ID == token::MUL && !lowerer.recvChecked(s, u) {
+			self.noLearn = true
+		}
+		self.value(s.Expr)
+		self.noLearn = false
+	}
+
+	// Reports whether the code generated for the call of the method checks the nil pointer of the receiver
+	// `u` (an implicit dereference): a smart pointer, and a method which is not declared with `&self`.
+	fn recvChecked(mut s: &sema::StructSubIdentExpr, mut u: &sema::UnaryExpr): bool {
+		if !isSptr(u.Expr.Type) || s.Method == nil || s.Method.Decl == nil || len(s.Method.Decl.Params) == 0 {
+			return false
+		}
+		mut recv := s.Method.Decl.Params[0]
+		return recv != nil && recv.IsSelf() && !recv.IsSmartptr()
+	}
+
+	// Lowers a unary operation. A dereference of a smart pointer or of a reference variable is a site.
+	fn unary(mut *self, mut u: &sema::UnaryExpr): int {
+		noLearn := self.noLearn
+		self.noLearn = false
+		mut x := self.value(u.Expr)
+		if u.Op == nil {
+			return self.unknown()
+		}
+		match u.Op.ID {
+		| token::MUL:
+			// The receiver of a method call is not checked for a reference variable: no site.
+			if isSptr(u.Expr.Type) || (isRefPtrModel(u.Expr.Model) && !noLearn) {
+				if x < 0 {
+					x = self.unknown()
+				}
+				site := self.emit(OpSite, x)
+				self.sites = append(self.sites, Site{Expr: u, Val: site})
+				if !noLearn {
+					self.learn(x)
+				}
+			}
+			mut lt := locationType(u)
+			if isSptr(lt) {
+				return self.readLocation(u)
+			}
+			return -1
+		| token::AND:
+			// The address of a variable is never nil. Nothing is known about the address of anything else
+			// (an element, what a pointer points to...).
+			if lowerer.addressNotNil(u.Expr.Model) {
+				return self.emit(OpNonNilC)
+			}
+			return self.unknown()
+		}
+		return -1
+	}
+
+	// Reports whether the address of the expression is not nil: a variable, or a field of a variable of
+	// struct type (not behind a pointer).
+	fn addressNotNil(mut m: sema::Expr): bool {
+		match type m {
+		| &sema::Var:
+			return true
+		| &sema::StructSubIdentExpr:
+			mut s := m.(&sema::StructSubIdentExpr)
+			if s.Method != nil || s.Field == nil {
+				return false
+			}
+			return lowerer.addressNotNil(s.Expr.Model)
+		|:
+		}
+		return false
+	}
+
+	fn call(mut *self, mut fc: &sema::FuncCallExpr) {
+		if fc.Func == nil || fc.Expr != nil {
+			self.expr(fc.Expr)
+		}
+		for (_, mut a) in fc.Args {
+			self.expr(a)
+		}
+		self.ensure()
+		self.clobber()
+		if fc.Handler != nil {
+			saved := self.noMem
+			hb := self.newBlock()
+			ok := self.newBlock()
+			merge := self.newBlock()
+			self.f.CFG.AddEdge(self.cur, hb)
+			self.f.CFG.AddEdge(self.cur, ok)
+			self.cur = hb
+			self.lowerScope(fc.Handler)
+			self.jump(merge)
+			self.cur = ok
+			self.jump(merge)
+			self.cur = merge
+			self.noMem = saved
+		}
+	}
+}

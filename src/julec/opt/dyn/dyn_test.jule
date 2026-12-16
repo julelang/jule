@@ -1,0 +1,206 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+use "std/testing"
+
+// ---- lattice ----
+
+fn allStates(): []int { return [Bottom, Nil, Unknown, firstFact, firstFact + 1, firstFact + 2] }
+
+// Reports whether a is below or equal to b: Bottom is the least state, Unknown the greatest.
+fn leq(a: int, b: int): bool { return a == b || a == Bottom || b == Unknown }
+
+#test
+fn testJoin(t: &testing::T) {
+	t.Assert(join(Bottom, Nil) == Nil, "bottom is the unit of join")
+	t.Assert(join(Nil, Nil) == Nil, "nil with nil")
+	t.Assert(join(firstFact, firstFact) == firstFact, "a fact with itself")
+	t.Assert(join(firstFact, firstFact+1) == Unknown, "two facts")
+	t.Assert(join(Nil, firstFact) == Unknown, "nil and a fact")
+	t.Assert(join(Unknown, firstFact) == Unknown, "unknown absorbs")
+	for _, a in allStates() {
+		t.Assert(join(a, Bottom) == a, "bottom is the unit")
+		t.Assert(join(a, Unknown) == Unknown, "unknown is the top")
+		for _, b in allStates() {
+			t.Assert(join(a, b) == join(b, a), "join is commutative")
+			t.Assert(leq(a, join(a, b)) && leq(b, join(a, b)), "join is an upper bound")
+			for _, c in allStates() {
+				t.Assert(join(join(a, b), c) == join(a, join(b, c)), "join is associative")
+			}
+		}
+	}
+}
+
+#test
+fn testBottomIsNoProof(t: &testing::T) {
+	// The states which prove an assertion are the facts only.
+	t.Assert(Bottom < firstFact && Nil < firstFact && Unknown < firstFact, "only facts are proofs")
+}
+
+// ---- solver on hand-built functions ----
+
+// Solves the function and returns the state of the operand of the site.
+fn operandState(mut f: &ssa::Func, site: int): int {
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	if !s.solve() {
+		return -1
+	}
+	return s.st[f.Values[site].Args[0]]
+}
+
+fn factOf(mut f: &ssa::Func, block: int, k: int): int {
+	id := f.Emit(block, OpConcrete)
+	f.Values[id].Aux = i64(k)
+	return id
+}
+
+// entry branches to a and b, which assign the variable; join uses it.
+fn buildJoin(va: int, vb: int): (&ssa::Func, int) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	a := f.CFG.NewBlock()
+	b := f.CFG.NewBlock()
+	join := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, a)
+	f.CFG.AddEdge(entry, b)
+	f.CFG.AddEdge(a, join)
+	f.CFG.AddEdge(b, join)
+	p := f.NewVar()
+	f.EmitStore(a, p, valueOfState(f, a, va))
+	f.EmitStore(b, p, valueOfState(f, b, vb))
+	x := f.EmitLoad(join, p)
+	site := f.Emit(join, OpSite, x)
+	return f, site
+}
+
+// Emits the value which has the state in the block: a fact, nil or unknown.
+fn valueOfState(mut f: &ssa::Func, block: int, st: int): int {
+	match {
+	| st == Nil:
+		return f.Emit(block, OpNilC)
+	| st >= firstFact:
+		return factOf(f, block, st-firstFact)
+	|:
+		return f.Emit(block, ssa::OpUnknown)
+	}
+}
+
+#test
+fn testPhiSameFact(t: &testing::T) {
+	mut f, site := buildJoin(firstFact, firstFact)
+	t.Assert(operandState(f, site) == firstFact, "the same fact on every incoming path survives the merge")
+}
+
+#test
+fn testPhiDifferentFacts(t: &testing::T) {
+	mut f, site := buildJoin(firstFact, firstFact+1)
+	t.Assert(operandState(f, site) == Unknown, "different types give nothing")
+}
+
+#test
+fn testPhiFactAndNil(t: &testing::T) {
+	mut f, site := buildJoin(firstFact, Nil)
+	t.Assert(operandState(f, site) == Unknown, "a path with the nil interface")
+}
+
+#test
+fn testPhiFactAndUnknown(t: &testing::T) {
+	mut f, site := buildJoin(firstFact, Unknown)
+	t.Assert(operandState(f, site) == Unknown, "a path with an unknown value")
+}
+
+#test
+fn testFactOnOneBranchOnly(t: &testing::T) {
+	// The variable is assigned on one branch only: the other path has the value from the entry.
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	a := f.CFG.NewBlock()
+	join := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, a)
+	f.CFG.AddEdge(entry, join)
+	f.CFG.AddEdge(a, join)
+	p := f.NewVar()
+	f.EmitStore(entry, p, f.Emit(entry, ssa::OpUnknown))
+	f.EmitStore(a, p, factOf(f, a, 0))
+	x := f.EmitLoad(join, p)
+	site := f.Emit(join, OpSite, x)
+	t.Assert(operandState(f, site) == Unknown, "the path which skips the assignment is unknown")
+}
+
+// A loop: the variable has the fact 0 at the entry and is assigned `back` in the loop body.
+fn loopSite(back: int): (&ssa::Func, int) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	head := f.CFG.NewBlock()
+	body := f.CFG.NewBlock()
+	exit := f.CFG.NewBlock()
+	f.CFG.AddEdge(entry, head)
+	f.CFG.AddEdge(head, body)
+	f.CFG.AddEdge(head, exit)
+	f.CFG.AddEdge(body, head)
+	p := f.NewVar()
+	f.EmitStore(entry, p, factOf(f, entry, 0))
+	x := f.EmitLoad(head, p)
+	site := f.Emit(head, OpSite, x)
+	f.EmitStore(body, p, valueOfState(f, body, back))
+	return f, site
+}
+
+#test
+fn testLoopPhi(t: &testing::T) {
+	mut f, mut site := loopSite(firstFact)
+	t.Assert(operandState(f, site) == firstFact, "the same fact at the entry and on the back edge")
+	f, site = loopSite(firstFact + 1)
+	t.Assert(operandState(f, site) == Unknown, "the back edge brings another type")
+	f, site = loopSite(Nil)
+	t.Assert(operandState(f, site) == Unknown, "the back edge brings nil")
+	f, site = loopSite(Unknown)
+	t.Assert(operandState(f, site) == Unknown, "the back edge brings an unknown value")
+}
+
+#test
+fn testCopy(t: &testing::T) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	v := factOf(f, entry, 2)
+	c := f.Emit(entry, ssa::OpCopy, v)
+	site := f.Emit(entry, OpSite, c)
+	t.Assert(operandState(f, site) == firstFact+2, "a copy has the state of its source")
+}
+
+#test
+fn testBudget(t: &testing::T) {
+	mut f, _ := loopSite(firstFact)
+	ssa::Construct(f)
+	mut s := solver.new(f)
+	s.budget = 1
+	t.Assert(!s.solve(), "an exhausted budget is reported")
+	t.Assert(s.failed, "and remembered")
+}
+
+#test
+fn testUnknownOperationsAreUnknown(t: &testing::T) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	// An operation the solver does not know.
+	v := f.Emit(entry, ssa::OpUserBase+1000)
+	site := f.Emit(entry, OpSite, v)
+	t.Assert(operandState(f, site) == Unknown, "an unknown operation is Unknown")
+}
+
+#test
+fn testWellFormed(t: &testing::T) {
+	mut f := ssa::Func.New()
+	entry := f.CFG.NewBlock()
+	v := f.Emit(entry, OpNilC)
+	f.Emit(entry, OpSite, v)
+	ssa::Construct(f)
+	t.Assert(wellFormed(f), "a complete function")
+	mut g := ssa::Func.New()
+	e := g.CFG.NewBlock()
+	g.Emit(e, OpSite, 99)
+	t.Assert(!wellFormed(g), "an operand which does not exist")
+}

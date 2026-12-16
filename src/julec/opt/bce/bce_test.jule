@@ -1,0 +1,817 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+use "std/testing"
+
+fn full64(): Range { return fullRange(64, true) }
+
+fn rng(lo: i64, hi: i64): Range { return Range{Lo: lo, Hi: hi} }
+
+fn inside(r: Range, x: i64): bool {
+	if r.Bot {
+		return false
+	}
+	return x >= r.Lo && x <= r.Hi
+}
+
+#test
+fn testRangeLattice(t: &testing::T) {
+	a := rng(1, 5)
+	b := rng(3, 9)
+	j := a.Join(b)
+	t.Assert(j.Lo == 1 && j.Hi == 9, "join")
+	m := a.Meet(b)
+	t.Assert(m.Lo == 3 && m.Hi == 5, "meet")
+	t.Assert(a.Meet(rng(7, 8)).Bot, "disjoint meet is bottom")
+	t.Assert(bottom().Join(a).Equal(a), "bottom is the unit of join")
+	t.Assert(a.Meet(bottom()).Bot, "meet with bottom")
+	t.Assert(constRange(4).IsConst() && !a.IsConst(), "IsConst")
+	t.Assert(!full64().HasLo() && !full64().HasHi(), "sentinels carry no bound")
+}
+
+#test
+fn testFullRange(t: &testing::T) {
+	mut r := fullRange(8, true)
+	t.Assert(r.Lo == -128 && r.Hi == 127, "i8")
+	r = fullRange(8, false)
+	t.Assert(r.Lo == 0 && r.Hi == 255, "u8")
+	r = fullRange(32, false)
+	t.Assert(r.Lo == 0 && r.Hi == 4294967295, "u32")
+	r = fullRange(64, false)
+	t.Assert(r.Lo == 0 && r.Hi == PosInf, "u64 upper end is unknown")
+}
+
+#test
+fn testWidening(t: &testing::T) {
+	full := full64()
+	lim := i64(1) << 60
+	old := rng(0, 0)
+	mut w := old.Widen(rng(0, 1), full, lim)
+	t.Assert(w.Lo == 0 && w.Hi == lim, "growing upper end goes to the threshold")
+	w = rng(0, lim).Widen(rng(0, lim+1), full, lim)
+	t.Assert(w.Hi == PosInf, "past the threshold goes to the type limit")
+	w = rng(0, 5).Widen(rng(-1, 5), full, lim)
+	t.Assert(w.Lo == -lim && w.Hi == 5, "growing lower end")
+	w = rng(0, 5).Widen(rng(0, 5), full, lim)
+	t.Assert(w.Equal(rng(0, 5)), "stable range is kept")
+}
+
+#test
+fn testRemRange(t: &testing::T) {
+	full := full64()
+	// The sign of the remainder is the sign of the dividend and it can be zero.
+	mut r := remRange(constRange(-1), rng(1, 1), full)
+	t.Assert(inside(r, 0), "-1 % 1 is 0")
+	r = remRange(constRange(-1), rng(1, 10), full)
+	t.Assert(r.Lo == -1 && r.Hi == 0, "-1 % [1,10]")
+	r = remRange(rng(0, 100), rng(1, 10), full)
+	t.Assert(r.Lo == 0 && r.Hi == 9, "[0,100] % [1,10]")
+	r = remRange(rng(0, 3), rng(5, 10), full)
+	t.Assert(r.Lo == 0 && r.Hi == 3, "small dividend")
+	r = remRange(rng(-100, 100), rng(1, 4), full)
+	t.Assert(r.Lo == -3 && r.Hi == 3, "mixed dividend")
+	r = remRange(rng(0, 100), rng(0, 10), full)
+	t.Assert(r.Equal(full), "possibly zero divisor is not modelled")
+}
+
+// Checks one operation on every pair of small intervals: every concrete result must be
+// inside the computed interval. Operations which may wrap are not reported by the
+// transfer function as exact: their result is the full range, which is trivially sound.
+fn exhaustive(t: &testing::T, name: string, op: fn(x: i64, y: i64): (i64, bool), f: fn(a: Range, b: Range): Range) {
+	mut alo := i64(-5)
+	for alo <= 5; alo++ {
+		mut ahi := alo
+		for ahi <= 5; ahi++ {
+			mut blo := i64(-4)
+			for blo <= 6; blo++ {
+				mut bhi := blo
+				for bhi <= 6; bhi++ {
+					r := f(rng(alo, ahi), rng(blo, bhi))
+					mut x := alo
+					for x <= ahi; x++ {
+						mut y := blo
+						for y <= bhi; y++ {
+							v, ok := op(x, y)
+							if !ok {
+								continue
+							}
+							if !inside(r, v) {
+								t.Errorf("{}: {} op {} = {} not in [{}, {}] for a=[{},{}] b=[{},{}]",
+									name, x, y, v, r.Lo, r.Hi, alo, ahi, blo, bhi)
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+#test
+fn testTransferSoundness(t: &testing::T) {
+	full := full64()
+	exhaustive(t, "add", fn(x: i64, y: i64): (i64, bool) { return x + y, true },
+		fn(a: Range, b: Range): Range { return addRange(a, b, full).R })
+	exhaustive(t, "sub", fn(x: i64, y: i64): (i64, bool) { return x - y, true },
+		fn(a: Range, b: Range): Range { return subRange(a, b, full).R })
+	exhaustive(t, "mul", fn(x: i64, y: i64): (i64, bool) { return x * y, true },
+		fn(a: Range, b: Range): Range { return mulRange(a, b, full).R })
+	exhaustive(t, "div", fn(x: i64, y: i64): (i64, bool) {
+		if y == 0 {
+			return 0, false
+		}
+		return x / y, true
+	},
+		fn(a: Range, b: Range): Range { return divRange(a, b, full) })
+	exhaustive(t, "rem", fn(x: i64, y: i64): (i64, bool) {
+		if y == 0 {
+			return 0, false
+		}
+		return x % y, true
+	},
+		fn(a: Range, b: Range): Range { return remRange(a, b, full) })
+	exhaustive(t, "and", fn(x: i64, y: i64): (i64, bool) { return x & y, true },
+		fn(a: Range, b: Range): Range { return andRange(a, b, full) })
+	exhaustive(t, "or", fn(x: i64, y: i64): (i64, bool) { return x | y, true },
+		fn(a: Range, b: Range): Range { return orXorRange(a, b, full) })
+	exhaustive(t, "xor", fn(x: i64, y: i64): (i64, bool) { return x ^ y, true },
+		fn(a: Range, b: Range): Range { return orXorRange(a, b, full) })
+	exhaustive(t, "shr", fn(x: i64, y: i64): (i64, bool) {
+		if y < 0 {
+			return 0, false
+		}
+		return x >> u64(y), true
+	},
+		fn(a: Range, b: Range): Range { return shrRange(a, b, full, 64) })
+	exhaustive(t, "shl", fn(x: i64, y: i64): (i64, bool) {
+		if y < 0 {
+			return 0, false
+		}
+		return x << u64(y), true
+	},
+		fn(a: Range, b: Range): Range { return shlRange(a, b, full).R })
+}
+
+// Jule defines x >> n as 0 when n is not below the width of the type, also for a negative x
+// (measured: i32(-5) >> 40 is 0, i8(-128) >> 8 is 0), while the arithmetic shift gives -1.
+#test
+fn testShrCountAtLeastWidth(t: &testing::T) {
+	mut r := shrRange(constRange(-5), constRange(40), fullRange(32, true), 32)
+	t.Assert(r.IsConst() && r.Lo == 0, "i32 -5 >> 40")
+	r = shrRange(rng(-128, -128), constRange(8), fullRange(8, true), 8)
+	t.Assert(r.IsConst() && r.Lo == 0, "i8 -128 >> 8")
+	r = shrRange(constRange(-5), constRange(31), fullRange(32, true), 32)
+	t.Assert(r.IsConst() && r.Lo == -1, "i32 -5 >> 31 is still the arithmetic shift")
+	r = shrRange(rng(-8, -8), constRange(2), fullRange(64, true), 64)
+	t.Assert(r.IsConst() && r.Lo == -2, "i64 -8 >> 2")
+	r = shrRange(rng(-8, 100), rng(0, 70), fullRange(32, true), 32)
+	t.Assert(inside(r, 0) && inside(r, -8) && inside(r, 100) && inside(r, -1), "unknown count of a mixed range")
+}
+
+#test
+fn testWrapAround(t: &testing::T) {
+	full := fullRange(8, true)
+	mut r := addRange(rng(100, 100), rng(100, 100), full)
+	t.Assert(r.Wrap && r.R.Equal(full), "i8 100+100 wraps")
+	r = addRange(rng(1, 2), rng(3, 4), full)
+	t.Assert(!r.Wrap && r.R.Equal(rng(4, 6)), "no wrap")
+	r = subRange(rng(0, 0), rng(1, 1), fullRange(8, false))
+	t.Assert(r.Wrap, "u8 0-1 wraps")
+	r = mulRange(rng(1<<40, 1<<40), rng(1<<40, 1<<40), full64())
+	t.Assert(r.Wrap, "i64 overflow of a product")
+}
+
+#test
+fn testRefine(t: &testing::T) {
+	// x < 10
+	mut r := refineRange(full64(), RelLT, constRange(10), 0, false)
+	t.Assert(r.HasHi() && r.Hi == 9 && !r.HasLo(), "x < 10")
+	// x >= 3
+	r = refineRange(full64(), RelGE, constRange(3), 0, false)
+	t.Assert(r.Lo == 3 && !r.HasHi(), "x >= 3")
+	// x <= n - 1 with n in [0, 8]
+	r = refineRange(full64(), RelLE, rng(0, 8), -1, false)
+	t.Assert(r.Hi == 7, "x <= n-1")
+	r = refineRange(rng(0, 100), RelEQ, constRange(7), 0, false)
+	t.Assert(r.IsConst() && r.Lo == 7, "x == 7")
+	t.Assert(refineRange(rng(0, 3), RelGT, constRange(5), 0, false).Bot, "empty refinement is bottom")
+	r = refineRange(rng(0, 100), RelNE, constRange(5), 0, false)
+	t.Assert(r.Lo == 0 && r.Hi == 100, "!= does not shrink the interior")
+	// A signed 64-bit n has the maximum and the minimum as real bounds: x < n gives x <= MAX-1, x > n gives x >= MIN+1;
+	// without the type information the sentinel claims nothing.
+	r = refineRange(full64(), RelLT, full64(), 0, true)
+	t.Assert(r.HasHi() && r.Hi == PosInf-1 && !r.HasLo(), "x < n, n signed 64-bit: x <= MAX-1")
+	r = refineRange(full64(), RelLT, full64(), 0, false)
+	t.Assert(!r.HasHi(), "x < n, unknown type: nothing")
+	r = refineRange(full64(), RelGT, full64(), 0, true)
+	t.Assert(r.HasLo() && r.Lo == NegInf+1 && !r.HasHi(), "x > n, n signed 64-bit: x >= MIN+1")
+	r = refineRange(full64(), RelLE, full64(), 0, true)
+	t.Assert(!r.HasHi(), "x <= n gives no finite bound")
+	r = refineRange(full64(), RelLT, full64(), 5, true)
+	t.Assert(!r.HasHi(), "x < n+5 gives no finite bound")
+	r = refineRange(full64(), RelLT, full64(), -5, true)
+	t.Assert(r.HasHi() && r.Hi == PosInf-6, "x < n-5: x <= MAX-6")
+}
+
+// Builds the function:
+//
+//	n := unknown length
+//	i := 0
+//	for i < n { site(i, n); i += step }
+//
+// guard tells whether the loop body is refined by the condition.
+fn countingLoop(guard: bool, step: i64, off: i64): (&ssa::Func, int) {
+	mut f := ssa::Func.New()
+	b0 := f.CFG.NewBlock()
+	b1 := f.CFG.NewBlock()
+	b2 := f.CFG.NewBlock()
+	b3 := f.CFG.NewBlock()
+	f.CFG.AddEdge(b0, b1)
+	f.CFG.AddEdge(b1, b2)
+	f.CFG.AddEdge(b1, b3)
+	f.CFG.AddEdge(b2, b1)
+	iv := f.NewVar()
+	n := f.Emit(b0, OpLenUnknown)
+	f.Values[n].Bits = 64
+	f.Values[n].Signed = true
+	zero := f.EmitConst(b0, 0)
+	f.Values[zero].Bits = 64
+	f.Values[zero].Signed = true
+	f.EmitStore(b0, iv, zero)
+	if guard {
+		pi := f.EmitPiVar(b2, iv, RelLT, n)
+		f.Values[pi].Aux2 = 0
+	}
+	mut idx := f.EmitLoad(b2, iv)
+	if off != 0 {
+		c := f.EmitConst(b2, off)
+		f.Values[c].Bits = 64
+		f.Values[c].Signed = true
+		idx = f.Emit(b2, OpAdd, idx, c)
+		f.Values[idx].Bits = 64
+		f.Values[idx].Signed = true
+	}
+	site := f.Emit(b2, OpSite, idx, n)
+	f.Values[site].Aux = -1
+	cur := f.EmitLoad(b2, iv)
+	st := f.EmitConst(b2, step)
+	f.Values[st].Bits = 64
+	f.Values[st].Signed = true
+	nx := f.Emit(b2, OpAdd, cur, st)
+	f.Values[nx].Bits = 64
+	f.Values[nx].Signed = true
+	f.EmitStore(b2, iv, nx)
+	return f, site
+}
+
+fn solveSite(mut f: &ssa::Func, site: int): bool {
+	ssa::Construct(f)
+	if !wellFormed(f) {
+		return false
+	}
+	mut s := solver.new(f, 64)
+	if !s.solve() {
+		return false
+	}
+	s.buildGraph()
+	return s.siteSafe(f.Values[site])
+}
+
+#test
+fn testSolverGuardedLoop(t: &testing::T) {
+	mut f, mut site := countingLoop(true, 1, 0)
+	t.Assert(solveSite(f, site), "for i < n { n[i]; i++ } is safe")
+	f, site = countingLoop(true, 2, 0)
+	t.Assert(solveSite(f, site), "step 2 is safe")
+}
+
+#test
+fn testSolverUnguardedLoop(t: &testing::T) {
+	mut f, mut site := countingLoop(false, 1, 0)
+	t.Assert(!solveSite(f, site), "without the loop condition the index is unbounded")
+}
+
+#test
+fn testSolverOffset(t: &testing::T) {
+	// i + 1 is not below n when i < n.
+	mut f, mut site := countingLoop(true, 1, 1)
+	t.Assert(!solveSite(f, site), "n[i+1] under i < n is not safe")
+	// i - 1 can be negative at the first iteration.
+	f, site = countingLoop(true, 1, -1)
+	t.Assert(!solveSite(f, site), "n[i-1] under i < n is not safe")
+}
+
+#test
+fn testSolverArrayLength(t: &testing::T) {
+	// A site on an array of 4 elements, with index in [0, 3] by the interval alone.
+	mut f := ssa::Func.New()
+	b0 := f.CFG.NewBlock()
+	a := f.Emit(b0, ssa::OpUnknown)
+	f.Values[a].Bits = 8
+	f.Values[a].Signed = false
+	c := f.EmitConst(b0, 3)
+	f.Values[c].Bits = 8
+	f.Values[c].Signed = false
+	idx := f.Emit(b0, OpAnd, a, c)
+	f.Values[idx].Bits = 8
+	f.Values[idx].Signed = false
+	site := f.Emit(b0, OpSite, idx, -1)
+	f.Values[site].Aux = 4
+	ok := solveSite(f, site)
+	t.Assert(ok, "idx & 3 < 4")
+	f.Values[site].Aux = 3
+	mut s := solver.new(f, 64)
+	t.Assert(s.solve(), "solve")
+	s.buildGraph()
+	t.Assert(!s.siteSafe(f.Values[site]), "idx & 3 < 3 is not provable")
+}
+
+// ---- soundness of the transfer functions for the real integer types ----
+//
+// For a grid of intervals of the type, the concrete result of the operation on sample points
+// of the intervals, computed by Jule itself in that type (wrap-around, shifts which are not below
+// the width give 0), must be inside the interval computed by the transfer function.
+
+fn rangeOp(op: int, a: Range, b: Range, full: Range, bits: int): Range {
+	match op {
+	| 0:
+		return addRange(a, b, full).R
+	| 1:
+		return subRange(a, b, full).R
+	| 2:
+		return mulRange(a, b, full).R
+	| 3:
+		return divRange(a, b, full)
+	| 4:
+		return remRange(a, b, full)
+	| 5:
+		return andRange(a, b, full)
+	| 6 | 7:
+		return orXorRange(a, b, full)
+	| 8:
+		return shlRange(a, b, full).R
+	| 9:
+		return shrRange(a, b, full, bits)
+	}
+	return full
+}
+
+fn samples(lo: i64, hi: i64): []i64 {
+	mut out := [lo, hi, 0, 1, -1, lo + 1, hi - 1, lo/2 + hi/2]
+	mut res := make([]i64, 0, len(out))
+	for _, v in out {
+		if v >= lo && v <= hi {
+			res = append(res, v)
+		}
+	}
+	return res
+}
+
+fn concrete_i8(op: int, x: i64, y: i64): (i64, bool) {
+	a := i8(x)
+	b := i8(y)
+	match op {
+	| 0:
+		return i64(a + b), true
+	| 1:
+		return i64(a - b), true
+	| 2:
+		return i64(a * b), true
+	| 3:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a / b), true
+	| 4:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a % b), true
+	| 5:
+		return i64(a & b), true
+	| 6:
+		return i64(a | b), true
+	| 7:
+		return i64(a ^ b), true
+	| 8:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 8 {
+			return 0, true
+		}
+		return i64(a << b), true
+	| 9:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 8 {
+			return 0, true
+		}
+		return i64(a >> b), true
+	}
+	return 0, false
+}
+
+fn concrete_u8(op: int, x: i64, y: i64): (i64, bool) {
+	a := u8(x)
+	b := u8(y)
+	match op {
+	| 0:
+		return i64(a + b), true
+	| 1:
+		return i64(a - b), true
+	| 2:
+		return i64(a * b), true
+	| 3:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a / b), true
+	| 4:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a % b), true
+	| 5:
+		return i64(a & b), true
+	| 6:
+		return i64(a | b), true
+	| 7:
+		return i64(a ^ b), true
+	| 8:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 8 {
+			return 0, true
+		}
+		return i64(a << b), true
+	| 9:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 8 {
+			return 0, true
+		}
+		return i64(a >> b), true
+	}
+	return 0, false
+}
+
+fn concrete_i32(op: int, x: i64, y: i64): (i64, bool) {
+	a := i32(x)
+	b := i32(y)
+	match op {
+	| 0:
+		return i64(a + b), true
+	| 1:
+		return i64(a - b), true
+	| 2:
+		return i64(a * b), true
+	| 3:
+		if b == 0 {
+			return 0, false
+		}
+		if y == -1 && x == -2147483648 {
+			return 0, false
+		}
+		return i64(a / b), true
+	| 4:
+		if b == 0 {
+			return 0, false
+		}
+		if y == -1 && x == -2147483648 {
+			return 0, false
+		}
+		return i64(a % b), true
+	| 5:
+		return i64(a & b), true
+	| 6:
+		return i64(a | b), true
+	| 7:
+		return i64(a ^ b), true
+	| 8:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 32 {
+			return 0, true
+		}
+		return i64(a << b), true
+	| 9:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 32 {
+			return 0, true
+		}
+		return i64(a >> b), true
+	}
+	return 0, false
+}
+
+fn concrete_u32(op: int, x: i64, y: i64): (i64, bool) {
+	a := u32(x)
+	b := u32(y)
+	match op {
+	| 0:
+		return i64(a + b), true
+	| 1:
+		return i64(a - b), true
+	| 2:
+		return i64(a * b), true
+	| 3:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a / b), true
+	| 4:
+		if b == 0 {
+			return 0, false
+		}
+		return i64(a % b), true
+	| 5:
+		return i64(a & b), true
+	| 6:
+		return i64(a | b), true
+	| 7:
+		return i64(a ^ b), true
+	| 8:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 32 {
+			return 0, true
+		}
+		return i64(a << b), true
+	| 9:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 32 {
+			return 0, true
+		}
+		return i64(a >> b), true
+	}
+	return 0, false
+}
+
+fn checkType(t: &testing::T, name: string, bits: int, signed: bool, grid: []i64, conc: fn(op: int, x: i64, y: i64): (i64, bool)) {
+	full := fullRange(bits, signed)
+	mut op := 0
+	for op < 10; op++ {
+		checkOp(t, name, op, bits, full, grid, conc)
+	}
+}
+
+// Checks one operation; reports the first counterexample only.
+fn checkOp(t: &testing::T, name: string, op: int, bits: int, full: Range, grid: []i64, conc: fn(op: int, x: i64, y: i64): (i64, bool)) {
+	for i, alo in grid {
+		for _, ahi in grid[i:] {
+			for j, blo in grid {
+				for _, bhi in grid[j:] {
+					r := rangeOp(op, rng(alo, ahi), rng(blo, bhi), full, bits)
+					for _, x in samples(alo, ahi) {
+						for _, y in samples(blo, bhi) {
+							v, ok := conc(op, x, y)
+							if !ok {
+								continue
+							}
+							if !inside(r, v) {
+								t.Errorf("{} op {}: {} . {} = {} not in [{}, {}] for a=[{},{}] b=[{},{}]",
+									name, op, x, y, v, r.Lo, r.Hi, alo, ahi, blo, bhi)
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+#test
+fn testTransferSoundnessTypes(t: &testing::T) {
+	checkType(t, "i8", 8, true, [-128, -127, -64, -2, -1, 0, 1, 2, 7, 8, 9, 40, 63, 64, 126, 127],
+		fn(op: int, x: i64, y: i64): (i64, bool) { return concrete_i8(op, x, y) })
+	checkType(t, "u8", 8, false, [0, 1, 2, 3, 8, 9, 40, 127, 128, 129, 254, 255],
+		fn(op: int, x: i64, y: i64): (i64, bool) { return concrete_u8(op, x, y) })
+	checkType(t, "i32", 32, true, [-2147483648, -2147483647, -65536, -2, -1, 0, 1, 2, 31, 32, 33, 40, 62, 65535, 65536, 2147483646, 2147483647],
+		fn(op: int, x: i64, y: i64): (i64, bool) { return concrete_i32(op, x, y) })
+	checkType(t, "u32", 32, false, [0, 1, 2, 3, 31, 32, 33, 40, 62, 65535, 65536, 2147483647, 2147483648, 4294967294, 4294967295],
+		fn(op: int, x: i64, y: i64): (i64, bool) { return concrete_u32(op, x, y) })
+}
+
+// ---- 64-bit types: the sentinels ----
+//
+// NegInf and PosInf are real values of the i64 type (its minimum and maximum), and "no known bound"
+// for u64's upper end. The transfer functions must not forget that a sentinel endpoint can be
+// the extreme value itself: -MIN is MIN again, MAX+1 is MIN, ...
+
+fn concrete_i64(op: int, x: i64, y: i64): (i64, bool) {
+	match op {
+	| 0:
+		return x + y, true
+	| 1:
+		return x - y, true
+	| 2:
+		return x * y, true
+	| 3:
+		if y == 0 || (y == -1 && x == NegInf) {
+			return 0, false
+		}
+		return x / y, true
+	| 4:
+		if y == 0 || (y == -1 && x == NegInf) {
+			return 0, false
+		}
+		return x % y, true
+	| 5:
+		return x & y, true
+	| 6:
+		return x | y, true
+	| 7:
+		return x ^ y, true
+	| 8:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 64 {
+			return 0, true
+		}
+		return x << u64(y), true
+	| 9:
+		if y < 0 {
+			return 0, false
+		}
+		if y >= 64 {
+			return 0, true
+		}
+		return x >> u64(y), true
+	}
+	return 0, false
+}
+
+#test
+fn testTransferSoundnessI64Extremes(t: &testing::T) {
+	checkType(t, "i64", 64, true,
+		[NegInf, NegInf+1, -4611686018427387904, -65, -64, -2, -1, 0, 1, 2, 63, 64, 65, 4611686018427387904, PosInf-1, PosInf],
+		fn(op: int, x: i64, y: i64): (i64, bool) { return concrete_i64(op, x, y) })
+}
+
+fn concrete_u64(op: int, x: u64, y: u64): (u64, bool) {
+	match op {
+	| 0:
+		return x + y, true
+	| 1:
+		return x - y, true
+	| 2:
+		return x * y, true
+	| 3:
+		if y == 0 {
+			return 0, false
+		}
+		return x / y, true
+	| 4:
+		if y == 0 {
+			return 0, false
+		}
+		return x % y, true
+	| 5:
+		return x & y, true
+	| 6:
+		return x | y, true
+	| 7:
+		return x ^ y, true
+	| 8:
+		if y >= 64 {
+			return 0, true
+		}
+		return x << y, true
+	| 9:
+		if y >= 64 {
+			return 0, true
+		}
+		return x >> y, true
+	}
+	return 0, false
+}
+
+// Sample points of a u64 interval; a PosInf upper end stands for everything up to 2^64-1.
+fn samplesU(lo: i64, hi: i64): []u64 {
+	mut out := [u64(lo), u64(lo) + 1, 0, 1, 2, 63, 64, 65]
+	if hi == PosInf {
+		out = append(out, u64(PosInf), u64(PosInf)+1, u64(PosInf)+2, 18446744073709551615, 18446744073709551614)
+	} else {
+		out = append(out, u64(hi), u64(hi)-1, u64(lo)/2+u64(hi)/2)
+	}
+	mut res := make([]u64, 0, len(out))
+	for _, v in out {
+		if v < u64(lo) {
+			continue
+		}
+		if hi != PosInf && v > u64(hi) {
+			continue
+		}
+		res = append(res, v)
+	}
+	return res
+}
+
+fn insideU(r: Range, v: u64): bool {
+	if r.Bot {
+		return false
+	}
+	if v >= u64(PosInf) {
+		return r.Hi == PosInf
+	}
+	return i64(v) >= r.Lo && i64(v) <= r.Hi
+}
+
+#test
+fn testTransferSoundnessU64Extremes(t: &testing::T) {
+	grid := [i64(0), 1, 2, 3, 63, 64, 65, 4611686018427387904, PosInf - 1, PosInf]
+	full := fullRange(64, false)
+	mut op := 0
+	for op < 10; op++ {
+		for i, alo in grid {
+			for _, ahi in grid[i:] {
+				for j, blo in grid {
+					for _, bhi in grid[j:] {
+						r := rangeOp(op, rng(alo, ahi), rng(blo, bhi), full, 64)
+						for _, x in samplesU(alo, ahi) {
+							for _, y in samplesU(blo, bhi) {
+								v, ok := concrete_u64(op, x, y)
+								if !ok {
+									continue
+								}
+								if !insideU(r, v) {
+									t.Errorf("u64 op {}: {} . {} = {} not in [{}, {}] for a=[{},{}] b=[{},{}]",
+										op, x, y, v, r.Lo, r.Hi, alo, ahi, blo, bhi)
+									return
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// ---- refinement at the extreme values ----
+
+// If "x REL o + off" holds for concrete values, x must stay in the refined range of x. Only
+// the combinations whose o + off does not overflow are meaningful (a wrapped sum is never used
+// for a refinement: the guard must be free of wrap-around).
+#test
+fn testRefineExtremes(t: &testing::T) {
+	grid := [NegInf, NegInf + 1, NegInf + 2, -65, -2, -1, 0, 1, 2, 65, PosInf - 2, PosInf - 1, PosInf]
+	offs := [i64(-2), -1, 0, 1, 2]
+	rels := [RelLT, RelLE, RelGT, RelGE, RelEQ, RelNE]
+	for _, rel in rels {
+		for i, xlo in grid {
+			for _, xhi in grid[i:] {
+				for j, olo in grid {
+					for _, ohi in grid[j:] {
+						for _, off in offs {
+							r := refineRange(rng(xlo, xhi), rel, rng(olo, ohi), off, false)
+							for _, x in samples(xlo, xhi) {
+								for _, o in samples(olo, ohi) {
+									s := o + off
+									if (off > 0 && s < o) || (off < 0 && s > o) {
+										continue
+									}
+									mut holds := false
+									match rel {
+									| RelLT:
+										holds = x < s
+									| RelLE:
+										holds = x <= s
+									| RelGT:
+										holds = x > s
+									| RelGE:
+										holds = x >= s
+									| RelEQ:
+										holds = x == s
+									| RelNE:
+										holds = x != s
+									}
+									if holds && !inside(r, x) {
+										t.Errorf("rel {}: x={} o={} off={} holds, but x not in [{}, {}] (x in [{},{}], o in [{},{}])",
+											rel, x, o, off, r.Lo, r.Hi, xlo, xhi, olo, ohi)
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

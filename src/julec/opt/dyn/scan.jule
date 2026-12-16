@@ -1,0 +1,268 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "std/jule/ast"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Reports whether the type is an interface type: any, a type enum or a trait. Only variables of
+// these types hold dynamic type facts.
+fn isIface(mut t: &sema::Type): bool {
+	return t != nil && (obj::IsAny(t) || t.Trait() != nil)
+}
+
+// Returns the interface of the type for the facts: nil for any and type enums (their values
+// carry the type of the data itself), the trait for a trait (the type data of a trait value is
+// specific to the trait).
+fn ifaceOf(mut t: &sema::Type): &sema::Trait {
+	if obj::IsAny(t) {
+		return nil
+	}
+	return t.Trait()
+}
+
+// Returns the variable which is the root of the lvalue-like expression, or nil.
+fn rootVar(mut m: sema::Expr): &sema::Var {
+	match type m {
+	| &sema::Var:
+		return m.(&sema::Var)
+	| &sema::StructSubIdentExpr:
+		return rootVar((m.(&sema::StructSubIdentExpr)).Expr.Model)
+	| &sema::IndexingExpr:
+		return rootVar((m.(&sema::IndexingExpr)).Expr.Model)
+	| &sema::SlicingExpr:
+		return rootVar((m.(&sema::SlicingExpr)).Expr.Model)
+	| &sema::UnaryExpr:
+		return rootVar((m.(&sema::UnaryExpr)).Expr.Model)
+	| &sema::CastingExpr:
+		return rootVar((m.(&sema::CastingExpr)).Expr.Model)
+	|:
+	}
+	return nil
+}
+
+// Reports whether a dereference is on the path from the root variable to the expression.
+// What lies behind a pointer is not the memory of the variables on the path.
+fn throughDeref(mut m: sema::Expr): bool {
+	match type m {
+	| &sema::StructSubIdentExpr:
+		return throughDeref((m.(&sema::StructSubIdentExpr)).Expr.Model)
+	| &sema::IndexingExpr:
+		return throughDeref((m.(&sema::IndexingExpr)).Expr.Model)
+	| &sema::SlicingExpr:
+		return throughDeref((m.(&sema::SlicingExpr)).Expr.Model)
+	| &sema::CastingExpr:
+		return throughDeref((m.(&sema::CastingExpr)).Expr.Model)
+	| &sema::UnaryExpr:
+		mut u := m.(&sema::UnaryExpr)
+		if u.Op != nil && u.Op.ID == token::MUL {
+			return true
+		}
+		return throughDeref(u.Expr.Model)
+	|:
+	}
+	return false
+}
+
+// Pre-pass over a function body. It finds the variables whose memory can be reached through some
+// other path than their name, so the SSA value of them can not be trusted:
+//
+//   - the address of the variable is taken
+//   - the variable is captured by an anonymous function
+//   - the variable is passed to a mutable reference parameter, or it is the receiver of
+//     a method call (except when the receiver is behind a pointer)
+//   - the variable is a reference variable, or the target of a reference variable
+//
+// Such variables are never tracked as SSA variables: every read of them is unknown.
+struct scanner {
+	escaped: map[uintptr]bool
+	anons:   []&sema::AnonFuncExpr
+	insp:    &obj::ExprInspector
+}
+
+impl scanner {
+	fn new(): &scanner {
+		return &scanner{
+			escaped: make(map[uintptr]bool),
+			insp:    obj::ExprInspector.New(),
+		}
+	}
+
+	fn escape(mut *self, mut m: sema::Expr) {
+		v := rootVar(m)
+		if v != nil {
+			self.escaped[uintptr(v)] = true
+		}
+	}
+
+	fn expr(mut *self, mut m: sema::Expr) {
+		if m == nil {
+			return
+		}
+		mut mm := m
+		mut sc := self
+		self.insp.Inspect(&mm, fn|mut e| unsafe { sc.visit(e) })
+	}
+
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		match type *e {
+		| &sema::UnaryExpr:
+			mut u := (*e).(&sema::UnaryExpr)
+			if u.Op != nil && u.Op.ID == token::AND {
+				self.escape(u.Expr.Model)
+			}
+		| &sema::StructSubIdentExpr:
+			mut s := (*e).(&sema::StructSubIdentExpr)
+			if s.Method != nil && !throughDeref(s.Expr.Model) {
+				self.escape(s.Expr.Model)
+			}
+		| &sema::AnonFuncExpr:
+			mut a := (*e).(&sema::AnonFuncExpr)
+			for _, v in a.Captured {
+				self.escaped[uintptr(v)] = true
+			}
+			self.anons = append(self.anons, a)
+		| &sema::AddrcallExpr:
+			mut a := (*e).(&sema::AddrcallExpr)
+			for (_, mut arg) in a.Args {
+				if arg != nil {
+					self.escape(arg.Model)
+				}
+			}
+		| &sema::FuncCallExpr:
+			mut fc := (*e).(&sema::FuncCallExpr)
+			self.call(fc)
+		|:
+		}
+	}
+
+	fn call(mut *self, mut fc: &sema::FuncCallExpr) {
+		if fc.Func == nil {
+			for (_, mut a) in fc.Args {
+				self.escape(a)
+			}
+		} else {
+			for (i, mut a) in fc.Args {
+				if i >= len(fc.Func.Params) {
+					self.escape(a)
+					continue
+				}
+				const mask = ast::F_MUTABLE | ast::F_REFERENCE
+				if fc.Func.Params[i].Decl.AST.Flags&mask == mask {
+					self.escape(a)
+				}
+			}
+		}
+		if fc.Handler != nil {
+			self.scope(fc.Handler)
+		}
+	}
+
+	fn value(mut *self, mut v: &sema::Value) {
+		if v != nil {
+			self.expr(v.Model)
+		}
+	}
+
+	fn scope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		for (_, mut st) in s.Stmts {
+			self.stmt(st)
+		}
+	}
+
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		match type st {
+		| &sema::Scope:
+			self.scope(st.(&sema::Scope))
+		| &sema::Var:
+			mut v := st.(&sema::Var)
+			if v.Value != nil {
+				self.value(v.Value)
+				if v.AST.Flags&ast::F_REFERENCE != 0 {
+					self.escaped[uintptr(v)] = true
+					self.escape(v.Value.Model)
+				}
+			}
+		| &sema::Value:
+			self.value(st.(&sema::Value))
+		| &sema::Conditional:
+			mut c := st.(&sema::Conditional)
+			for (_, mut e) in c.Elifs {
+				if e == nil {
+					continue
+				}
+				self.expr(e.Expr)
+				self.scope(e.Scope)
+			}
+			if c.Default != nil {
+				self.scope(c.Default.Scope)
+			}
+		| &sema::InfIter:
+			self.scope(st.(&sema::InfIter).Scope)
+		| &sema::WhileIter:
+			mut w := st.(&sema::WhileIter)
+			self.expr(w.Expr)
+			if w.Next != nil {
+				self.stmt(w.Next)
+			}
+			self.scope(w.Scope)
+		| &sema::RangeIter:
+			mut r := st.(&sema::RangeIter)
+			self.value(r.Expr)
+			self.scope(r.Scope)
+		| &sema::Postfix:
+			self.expr(st.(&sema::Postfix).Expr)
+		| &sema::Assign:
+			mut a := st.(&sema::Assign)
+			self.expr(a.Left.Model)
+			self.expr(a.Right.Model)
+		| &sema::MultiAssign:
+			mut a := st.(&sema::MultiAssign)
+			for (_, mut l) in a.Left {
+				self.value(l)
+			}
+			self.expr(a.Right)
+		| &sema::Match:
+			mut m := st.(&sema::Match)
+			self.value(m.Expr)
+			for (_, mut c) in m.Cases {
+				if c == nil {
+					continue
+				}
+				for (_, mut e) in c.Exprs {
+					self.value(e)
+				}
+				self.scope(c.Scope)
+			}
+			if m.Default != nil {
+				self.scope(m.Default.Scope)
+			}
+		| &sema::Select:
+			mut s := st.(&sema::Select)
+			for (_, mut c) in s.Cases {
+				if c == nil {
+					continue
+				}
+				if c.Stmt != nil {
+					self.stmt(c.Stmt)
+				}
+				self.scope(c.Scope)
+			}
+			if s.Default != nil {
+				self.scope(s.Default.Scope)
+			}
+		| &sema::Return:
+			self.expr(st.(&sema::Return).Expr)
+		| &sema::Use:
+			self.value(st.(&sema::Use).Value)
+		| &sema::Throw:
+			self.value(st.(&sema::Throw).Error)
+		|:
+		}
+	}
+}
