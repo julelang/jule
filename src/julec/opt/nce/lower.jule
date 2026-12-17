@@ -57,6 +57,11 @@ struct lowerer {
 	keySlots: [][]string
 	keyRoots: map[uintptr][]int
 
+	// Reference variables whose own address is taken (scanner.exposed): the pointer variable is a key of memory
+	// (it can be written through the address), so it is forgotten by clobber like the keys above. Variable -> SSA
+	// variable (an element of keyVars).
+	refKeys: map[uintptr]int
+
 	brk:    map[uintptr]int
 	cont:   map[uintptr]int
 	labels: map[uintptr]int
@@ -108,6 +113,7 @@ impl lowerer {
 			varPtrs:  make(map[int]uintptr),
 			keys:     make(map[string]int),
 			keyRoots: make(map[uintptr][]int),
+			refKeys:  make(map[uintptr]int),
 			brk:      make(map[uintptr]int),
 			cont:     make(map[uintptr]int),
 			labels:   make(map[uintptr]int),
@@ -135,6 +141,22 @@ impl lowerer {
 			l.keyLast = append(l.keyLast, c.Last)
 			l.keySlots = append(l.keySlots, c.Slots)
 			l.keyRoots[c.Root] = append(l.keyRoots[c.Root], idx)
+		}
+		for (_, mut v) in sc.exposed {
+			if len(l.keyVars) >= maxKeys {
+				break
+			}
+			// Not a variable which anybody can reach by another way (captured, passed by reference...: escaped), a
+			// local one, not a constant: the same conditions as trackedRef, apart from the address.
+			if sc.escaped[uintptr(v)] || v.Scope == nil || v.AST.Flags&ast::F_CONST != 0 {
+				continue
+			}
+			// The parallel arrays of the keys: the pointer variable is a slot of its own ("V": it can not be
+			// overwritten by the store of a field or of a dereference path, only by clobber).
+			l.refKeys[uintptr(v)] = l.newVar()
+			l.keyVars = append(l.keyVars, l.refKeys[uintptr(v)])
+			l.keyLast = append(l.keyLast, "V")
+			l.keySlots = append(l.keySlots, nil)
 		}
 		return l
 	}
@@ -345,10 +367,53 @@ impl lowerer {
 	// the assignments the scan sees are the stores of the SSA variable, and the value of every other source is what
 	// the lowering knows about the expression (`&x` is not nil, the rest is unknown).
 	fn trackedRef(*self, mut v: &sema::Var): bool {
-		if !isRefPtr(v) || v.Scope == nil || self.ptrs.escaped[uintptr(v)] {
+		if !isRefPtr(v) || v.Scope == nil || self.ptrs.escaped[uintptr(v)] || self.ptrs.addrRef[uintptr(v)] {
 			return false
 		}
 		return v.AST.Flags&ast::F_CONST == 0
+	}
+
+	// Returns the SSA variable of the reference variable whose own address is taken, -1 if it is not one (or if
+	// the limit of the keys was reached: then nothing is known about it and its dereferences keep their checks).
+	//
+	// Such a variable is a memory key, not a tracked variable: the address lets code that the function does not
+	// show write the pointer (`unsafe { *&p = &z }`, a call which got the address). Its value is therefore a fact
+	// only until the next operation that may write memory: clobber stores unknown to it, as to every key, at the
+	// calls, the unsafe code, the stores through pointers and the other places which forget the memory facts. The
+	// facts are known before the lowering starts (the scan), so an operation which is met later in the program
+	// text but earlier in the execution (a loop) forgets them too. An assignment to the variable itself (`p = nil`)
+	// is a store of the key (it also forgets all the others, like every assignment to a reference variable).
+	fn refKeyOf(*self, mut v: &sema::Var): int {
+		if v == nil {
+			return -1
+		}
+		id, ok := self.refKeys[uintptr(v)]
+		if !ok {
+			return -1
+		}
+		return id
+	}
+
+	// Reads the value of the exposed reference variable: not in unsafe code, and not where the memory facts are
+	// not trustworthy (a statement with calls: the operands are evaluated in an unspecified order).
+	fn readRefKey(mut *self, kv: int): int {
+		if self.noMem || self.unsafeDepth > 0 {
+			return self.unknown()
+		}
+		return self.load(kv)
+	}
+
+	// Stores the value (-1 for unknown) to the exposed reference variable, if the variable is one.
+	fn storeRefKey(mut *self, mut v: &sema::Var, val: int) {
+		kv := self.refKeyOf(v)
+		if kv < 0 {
+			return
+		}
+		if val < 0 {
+			self.store(kv, self.unknown())
+		} else {
+			self.store(kv, val)
+		}
 	}
 
 	// Returns the SSA variable of the tracked variable.
@@ -426,6 +491,8 @@ impl lowerer {
 		} else {
 			self.clobber()
 		}
+		// After the clobber: the assignment to the variable wins over it.
+		self.storeRefKey(v, val)
 		if !isSptr(t) {
 			return
 		}
@@ -469,6 +536,9 @@ impl lowerer {
 				self.store(self.varOf(v), val)
 			}
 		}
+		// A new variable on every execution of the declaration, whose value is the one it was initialized with
+		// (until the next clobber, see refKeyOf).
+		self.storeRefKey(v, val)
 		if isSptr(v.Type) {
 			kv := self.keyOf(v)
 			if kv >= 0 {
@@ -677,6 +747,7 @@ impl lowerer {
 		if v != nil && self.trackedRef(v) {
 			self.store(self.varOf(v), self.unknown())
 		}
+		self.storeRefKey(v, -1)
 	}
 
 	fn assign(mut *self, mut a: &sema::Assign) {

@@ -186,12 +186,20 @@ fn locationOf(mut m: sema::Expr, canon: map[uintptr]uintptr): (location, bool) {
 //     variable itself is a pointer which only its own assignments change: a tracked variable when none of
 //     the other conditions hold (lowerer.trackedRef)
 //     Such variables are never tracked as SSA variables; they are memory locations.
+//     One exception: the address of a reference variable itself (`&p` with `p` a reference variable) does not
+//     escape it function-wide: the pointer variable becomes a memory key of the lowering (lowerer.refKeyOf),
+//     which every operation that may write memory forgets (clobber).
 //  2. the memory locations of smart pointer type which are read or written (candidates of
 //     the memory keys). They must be known before the lowering begins: an operation which
 //     forgets the facts has to forget all of them, including the ones which are met later
 //     in the program text but earlier in the execution (loops).
 struct scanner {
 	escaped: map[uintptr]bool
+
+	// The reference variables whose own address (`&p`, the pointer variable, not what it points to) is
+	// taken, in the order of the scan: exposed (and addrRef, the same as a set).
+	exposed: []&sema::Var
+	addrRef: map[uintptr]bool
 	anons:   []&sema::AnonFuncExpr
 	cands:   []location
 	insp:    &obj::ExprInspector
@@ -222,6 +230,7 @@ impl scanner {
 	fn new(): &scanner {
 		return &scanner{
 			escaped:  make(map[uintptr]bool),
+			addrRef:  make(map[uintptr]bool),
 			assigned: make(map[uintptr]bool),
 			canon:    make(map[uintptr]uintptr),
 			members:  make(map[uintptr][]uintptr),
@@ -233,6 +242,15 @@ impl scanner {
 		v := rootVar(m)
 		if v != nil {
 			self.escaped[uintptr(v)] = true
+		}
+	}
+
+	// Records that the address of the reference variable itself is taken.
+	fn exposeRef(mut *self, mut v: &sema::Var) {
+		p := uintptr(v)
+		if !self.addrRef[p] {
+			self.addrRef[p] = true
+			self.exposed = append(self.exposed, v)
 		}
 	}
 
@@ -302,7 +320,15 @@ impl scanner {
 		| &sema::UnaryExpr:
 			mut u := (*e).(&sema::UnaryExpr)
 			if u.Op != nil && u.Op.ID == token::AND {
-				self.escape(u.Expr.Model)
+				mut rv, isVar := u.Expr.Model.(&sema::Var)
+				if isVar && rv != nil && isRefPtr(rv) {
+					// `&p` of a reference variable: the address of the pointer variable. Whoever holds it can
+					// write the variable, so its value is a fact only until the next operation which may write
+					// memory (see lowerer.refKeyOf). What `p` points to is not exposed by this.
+					self.exposeRef(rv)
+				} else {
+					self.escape(u.Expr.Model)
+				}
 			}
 			self.candidate(*e)
 		| &sema::Var:
