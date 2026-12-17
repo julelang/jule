@@ -1,0 +1,92 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+
+// Limit of the worklist steps per function, in steps per value.
+const stepsPerValue = 60
+
+// Dynamic type analysis of an SSA function.
+//
+// Every value has a state of the domain (domain.jule). All the states start at Bottom and only
+// grow (the transfer functions are monotone and every state is joined with its previous one),
+// so the worklist iteration reaches the least fixed point, which over-approximates every
+// execution. If the step budget is exhausted the result is not used at all.
+struct solver {
+	f:      &ssa::Func
+	st:     []int
+	budget: int
+	failed: bool
+}
+
+impl solver {
+	fn new(mut f: &ssa::Func): &solver {
+		n := len(f.Values)
+		return &solver{
+			f:      f,
+			st:     make([]int, n),
+			budget: n*stepsPerValue + 1000,
+		}
+	}
+
+	// Transfer function of the value. Every operation which is not known gives Unknown.
+	fn eval(*self, v: &ssa::Value): int {
+		match v.Op {
+		| OpNilC:
+			return Nil
+		| OpConcrete:
+			return firstFact + int(v.Aux)
+		| ssa::OpCopy:
+			return self.st[v.Args[0]]
+		| ssa::OpPhi:
+			mut r := Bottom
+			for _, a in v.Args {
+				// An argument of -1 is an unreachable predecessor.
+				if a >= 0 {
+					r = join(r, self.st[a])
+				}
+			}
+			return r
+		|:
+			return Unknown
+		}
+	}
+
+	// Runs the analysis, reports whether it completed within the budget.
+	fn solve(mut *self): bool {
+		mut f := self.f
+		n := len(f.Values)
+		mut wl := ssa::Worklist.New(n)
+		order := f.CFG.ReversePostorder()
+		for _, b in order {
+			for _, id in f.CFG.Blocks[b].Values {
+				if !f.Values[id].Dead {
+					wl.Push(id)
+				}
+			}
+		}
+		for !wl.Empty() {
+			self.budget--
+			if self.budget < 0 {
+				self.failed = true
+				return false
+			}
+			id := wl.Pop()
+			v := f.Values[id]
+			if v.Dead {
+				continue
+			}
+			// States only grow: the join with the old state keeps the iteration ascending.
+			ns := join(self.st[id], self.eval(v))
+			if ns == self.st[id] {
+				continue
+			}
+			self.st[id] = ns
+			for _, u in f.Users[id] {
+				wl.Push(u)
+			}
+		}
+		return true
+	}
+}

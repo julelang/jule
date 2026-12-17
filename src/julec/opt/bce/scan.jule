@@ -1,0 +1,337 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "std/conv"
+use "std/jule/ast"
+use "std/jule/sema"
+use "std/jule/token"
+use "std/jule/types"
+
+// Integer type description.
+struct intTy {
+	Bits:   int
+	Signed: bool
+	Ok:     bool
+}
+
+// Returns the integer description of the type, Ok is false for non-integers.
+fn intTypeOf(mut t: &sema::Type): intTy {
+	if t == nil {
+		return intTy{}
+	}
+	mut p := t.Prim()
+	if p == nil {
+		return intTy{}
+	}
+	k := p.Kind
+	if types::IsSigInt(k) {
+		return intTy{Bits: bitsOf(k), Signed: true, Ok: true}
+	}
+	if types::IsUnsigInt(k) {
+		return intTy{Bits: bitsOf(k), Signed: false, Ok: true}
+	}
+	return intTy{}
+}
+
+fn bitsOf(k: string): int {
+	b := types::BitSizeOf(k)
+	if b <= 0 {
+		return 64
+	}
+	return b
+}
+
+// Reports whether the type is a slice or a string: the types whose length
+// is a property of the value and is tracked by shadow variables.
+fn isLenTracked(mut t: &sema::Type): bool {
+	if t == nil {
+		return false
+	}
+	if t.Slice() != nil {
+		return true
+	}
+	mut p := t.Prim()
+	return p != nil && p.IsString()
+}
+
+// Returns the static length of the array type, -1 if the type is not an array.
+fn arrayLenOf(mut t: &sema::Type): int {
+	if t == nil {
+		return -1
+	}
+	mut a := t.Array()
+	if a == nil {
+		return -1
+	}
+	return a.N
+}
+
+// Reports whether stores to a location of the type can never change a slice or string header.
+fn isScalarType(mut t: &sema::Type): bool {
+	if t == nil {
+		return false
+	}
+	mut p := t.Prim()
+	return p != nil && !p.IsString() && !p.IsAny()
+}
+
+// Returns the variable which is the root of the lvalue-like expression, or nil.
+fn rootVar(mut m: sema::Expr): &sema::Var {
+	match type m {
+	| &sema::Var:
+		return m.(&sema::Var)
+	| &sema::StructSubIdentExpr:
+		return rootVar((m.(&sema::StructSubIdentExpr)).Expr.Model)
+	| &sema::IndexingExpr:
+		return rootVar((m.(&sema::IndexingExpr)).Expr.Model)
+	| &sema::SlicingExpr:
+		return rootVar((m.(&sema::SlicingExpr)).Expr.Model)
+	| &sema::UnaryExpr:
+		return rootVar((m.(&sema::UnaryExpr)).Expr.Model)
+	| &sema::CastingExpr:
+		return rootVar((m.(&sema::CastingExpr)).Expr.Model)
+	|:
+	}
+	return nil
+}
+
+// Pre-pass over a function body. It finds the variables whose memory can be
+// reached through some other path than their name, so the SSA value of them can not be
+// trusted:
+//
+//   - the address of the variable is taken
+//   - the variable is captured by an anonymous function
+//   - the variable is passed to a mutable reference parameter, or it is the
+//     receiver of a method call
+//   - the variable is a reference variable, or the target of a reference variable
+//
+// These variables are never tracked by the analysis; every read of them is an unknown value.
+struct scanner {
+	escaped: map[uintptr]bool
+	anons:   []&sema::AnonFuncExpr
+	insp:    &obj::ExprInspector
+}
+
+impl scanner {
+	fn new(): &scanner {
+		return &scanner{
+			escaped: make(map[uintptr]bool),
+			insp:    obj::ExprInspector.New(),
+		}
+	}
+
+	fn escape(mut *self, mut m: sema::Expr) {
+		v := rootVar(m)
+		if v != nil {
+			self.escaped[uintptr(v)] = true
+		}
+	}
+
+	fn expr(mut *self, mut m: sema::Expr) {
+		if m == nil {
+			return
+		}
+		mut mm := m
+		mut sc := self
+		self.insp.Inspect(&mm, fn|mut e| unsafe { sc.visit(e) })
+	}
+
+	fn visit(mut *self, mut &e: *sema::Expr) {
+		match type *e {
+		| &sema::UnaryExpr:
+			mut u := (*e).(&sema::UnaryExpr)
+			if u.Op != nil && u.Op.ID == token::AND {
+				self.escape(u.Expr.Model)
+			}
+		| &sema::AnonFuncExpr:
+			mut a := (*e).(&sema::AnonFuncExpr)
+			for _, v in a.Captured {
+				self.escaped[uintptr(v)] = true
+			}
+			self.anons = append(self.anons, a)
+		| &sema::AddrcallExpr:
+			mut a := (*e).(&sema::AddrcallExpr)
+			for (_, mut arg) in a.Args {
+				if arg != nil {
+					self.escape(arg.Model)
+				}
+			}
+		| &sema::StructSubIdentExpr:
+			mut s := (*e).(&sema::StructSubIdentExpr)
+			if s.Method != nil {
+				self.escape(s.Expr.Model)
+			}
+		| &sema::FuncCallExpr:
+			mut fc := (*e).(&sema::FuncCallExpr)
+			self.call(fc)
+		|:
+		}
+	}
+
+	fn call(mut *self, mut fc: &sema::FuncCallExpr) {
+		if fc.Func == nil {
+			for (_, mut a) in fc.Args {
+				self.escape(a)
+			}
+		} else {
+			for (i, mut a) in fc.Args {
+				if i >= len(fc.Func.Params) {
+					self.escape(a)
+					continue
+				}
+				const mask = ast::F_MUTABLE | ast::F_REFERENCE
+				if fc.Func.Params[i].Decl.AST.Flags&mask == mask {
+					self.escape(a)
+				}
+			}
+		}
+		if fc.Handler != nil {
+			self.scope(fc.Handler)
+		}
+	}
+
+	fn value(mut *self, mut v: &sema::Value) {
+		if v != nil {
+			self.expr(v.Model)
+		}
+	}
+
+	fn scope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		for (_, mut st) in s.Stmts {
+			self.stmt(st)
+		}
+	}
+
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		match type st {
+		| &sema::Scope:
+			self.scope(st.(&sema::Scope))
+		| &sema::Var:
+			mut v := st.(&sema::Var)
+			if v.Value != nil {
+				self.value(v.Value)
+				if v.AST.Flags&ast::F_REFERENCE != 0 {
+					self.escaped[uintptr(v)] = true
+					self.escape(v.Value.Model)
+				}
+			}
+		| &sema::Value:
+			self.value(st.(&sema::Value))
+		| &sema::Conditional:
+			mut c := st.(&sema::Conditional)
+			for (_, mut e) in c.Elifs {
+				if e == nil {
+					continue
+				}
+				self.expr(e.Expr)
+				self.scope(e.Scope)
+			}
+			if c.Default != nil {
+				self.scope(c.Default.Scope)
+			}
+		| &sema::InfIter:
+			self.scope(st.(&sema::InfIter).Scope)
+		| &sema::WhileIter:
+			mut w := st.(&sema::WhileIter)
+			self.expr(w.Expr)
+			if w.Next != nil {
+				self.stmt(w.Next)
+			}
+			self.scope(w.Scope)
+		| &sema::RangeIter:
+			mut r := st.(&sema::RangeIter)
+			self.value(r.Expr)
+			// Elements are copies, but keep it conservative for reference iteration.
+			self.scope(r.Scope)
+		| &sema::Postfix:
+			self.expr(st.(&sema::Postfix).Expr)
+		| &sema::Assign:
+			mut a := st.(&sema::Assign)
+			self.expr(a.Left.Model)
+			self.expr(a.Right.Model)
+		| &sema::MultiAssign:
+			mut a := st.(&sema::MultiAssign)
+			for (_, mut l) in a.Left {
+				self.value(l)
+			}
+			self.expr(a.Right)
+		| &sema::Match:
+			mut m := st.(&sema::Match)
+			self.value(m.Expr)
+			for (_, mut c) in m.Cases {
+				for (_, mut e) in c.Exprs {
+					self.value(e)
+				}
+				self.scope(c.Scope)
+			}
+			if m.Default != nil {
+				self.scope(m.Default.Scope)
+			}
+		| &sema::Select:
+			mut s := st.(&sema::Select)
+			for (_, mut c) in s.Cases {
+				if c.Stmt != nil {
+					self.stmt(c.Stmt)
+				}
+				self.scope(c.Scope)
+			}
+			if s.Default != nil {
+				self.scope(s.Default.Scope)
+			}
+		| &sema::Return:
+			self.expr(st.(&sema::Return).Expr)
+		| &sema::Use:
+			self.value(st.(&sema::Use).Value)
+		| &sema::Throw:
+			self.value(st.(&sema::Throw).Error)
+		|:
+		}
+	}
+}
+
+// Returns a stable textual key of the memory location expression, or an empty string
+// if the expression is not a simple path (variable, field selection, dereference).
+// Keys are only meaningful together with a memory version: see [lowerer.memLen].
+fn memKey(mut m: sema::Expr): string {
+	match type m {
+	| &sema::Var:
+		return "V" + conv::FormatUint(u64(uintptr(m.(&sema::Var))), 16)
+	| &sema::StructSubIdentExpr:
+		mut s := m.(&sema::StructSubIdentExpr)
+		if s.Field == nil {
+			return ""
+		}
+		base := memKey(s.Expr.Model)
+		if base == "" {
+			return ""
+		}
+		return base + ".F" + conv::FormatUint(u64(uintptr(s.Field)), 16)
+	| &sema::UnaryExpr:
+		mut u := m.(&sema::UnaryExpr)
+		if u.Op == nil || u.Op.ID != token::MUL {
+			return ""
+		}
+		base := memKey(u.Expr.Model)
+		if base == "" {
+			return ""
+		}
+		return base + "*"
+	|:
+	}
+	return ""
+}
+
+// Returns a type instance for the integer description.
+fn mkType(ty: intTy): &sema::Type {
+	mut k := "u"
+	if ty.Signed {
+		k = "i"
+	}
+	k += conv::Itoa(ty.Bits)
+	return &sema::Type{Kind: &sema::Prim{Kind: k}}
+}

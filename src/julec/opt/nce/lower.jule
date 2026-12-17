@@ -1,0 +1,1103 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "julec/obj/meta"
+use "julec/opt/ssa"
+use "std/jule/ast"
+use "std/jule/constant"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Operations of the nil check analysis, on top of the generic SSA operations.
+const (
+	// The nil pointer.
+	OpNilC: int = ssa::OpUserBase + iota
+
+	// A pointer which is never nil: the result of new, or of an allocating struct literal.
+	OpNonNilC
+
+	// A dereference of the smart pointer Args[0], which has a nil check to decide on.
+	OpSite
+)
+
+// The most memory locations which are tracked in one function. The facts about the locations
+// are all forgotten by every clobber, so a limit keeps the size of the SSA function linear.
+const maxKeys = 24
+
+// Dereference to decide on.
+struct Site {
+	Expr: &sema::UnaryExpr
+	Val:  int // OpSite value.
+}
+
+// Lowers a function body into a pre-SSA ssa::Func.
+//
+// Two kinds of storage hold the pointers which are understood:
+//
+//   - A tracked variable: a local variable of smart pointer type which nobody can reach but by its
+//     name (see scanner). It is an SSA variable. It changes only by the assignments to it.
+//   - A memory key: a path (variable, field selection, dereference) of smart pointer type, such as
+//     p.next. It is an SSA variable too, but it is also changed by everything which may write the
+//     memory (clobber), and by the assignment to the variable at the root of its path.
+//
+// Every other pointer value (call results, elements, conversions...) is unknown.
+struct lowerer {
+	f:    &ssa::Func
+	cur:  int
+	ptrs: &scanner
+
+	entry:    int
+	vars:     map[uintptr]int
+	varPtrs:  map[int]uintptr
+	keys:     map[string]int
+	keyVars:  []int
+	keyLast:  []string
+	keySlots: [][]string
+	keyRoots: map[uintptr][]int
+
+	// Reference variables whose own address is taken (scanner.exposed): the pointer variable is a key of memory
+	// (it can be written through the address), so it is forgotten by clobber like the keys above. Variable -> SSA
+	// variable (an element of keyVars).
+	refKeys: map[uintptr]int
+
+	brk:    map[uintptr]int
+	cont:   map[uintptr]int
+	labels: map[uintptr]int
+	cases:  map[uintptr]int
+
+	sites: []Site
+
+	// Memory facts are not trustworthy in the current statement.
+	noMem: bool
+
+	// Depth of the unsafe scopes. Anything can happen to the memory there.
+	unsafeDepth: int
+
+	// Facts learned from the dereferences of the statement which is being lowered, applied when it
+	// completes (see learn and flushFacts).
+	pending: []fact
+
+	// Number of the stores so far, counted apart for the memory keys (epoch) and for the tracked variables
+	// (varEpoch). A pending fact is valid only if no store to its kind of variable happened since the
+	// dereference was lowered. (A call in the statement stores to the memory keys, not to the variables
+	// which nobody else can reach.)
+	epoch:    int
+	varEpoch: int
+
+	// Depth of the conditionally evaluated parts of the current statement (the right operand of && and ||).
+	condDepth: int
+
+	// The dereference which is lowered next is the receiver of a method call whose code does not check the
+	// pointer: it teaches nothing (see receiver).
+	noLearn: bool
+
+	bail: bool
+}
+
+// A dereference of the variable (a tracked variable or a memory key) which succeeded: the value which
+// the variable held at the epoch is not nil afterwards.
+struct fact {
+	Var:   int
+	Epoch: int
+	Local: bool // A tracked variable, otherwise a memory key.
+}
+
+impl lowerer {
+	fn new(mut sc: &scanner): &lowerer {
+		mut l := &lowerer{
+			f:        ssa::Func.New(),
+			ptrs:     sc,
+			vars:     make(map[uintptr]int),
+			varPtrs:  make(map[int]uintptr),
+			keys:     make(map[string]int),
+			keyRoots: make(map[uintptr][]int),
+			refKeys:  make(map[uintptr]int),
+			brk:      make(map[uintptr]int),
+			cont:     make(map[uintptr]int),
+			labels:   make(map[uintptr]int),
+			cases:    make(map[uintptr]int),
+		}
+		l.entry = l.f.CFG.NewBlock()
+		body := l.f.CFG.NewBlock()
+		l.f.CFG.AddEdge(l.entry, body)
+		l.cur = body
+		for (_, mut c) in sc.cands {
+			if len(l.keys) >= maxKeys {
+				break
+			}
+			_, ok := l.keys[c.Key]
+			if ok {
+				continue
+			}
+			// A variable which is an SSA variable is not a memory location.
+			if c.Bare && l.tracked(c.Var) {
+				continue
+			}
+			idx := len(l.keyVars)
+			l.keys[c.Key] = idx
+			l.keyVars = append(l.keyVars, l.newVar())
+			l.keyLast = append(l.keyLast, c.Last)
+			l.keySlots = append(l.keySlots, c.Slots)
+			l.keyRoots[c.Root] = append(l.keyRoots[c.Root], idx)
+		}
+		for (_, mut v) in sc.exposed {
+			if len(l.keyVars) >= maxKeys {
+				break
+			}
+			// Not a variable which anybody can reach by another way (captured, passed by reference...: escaped), a
+			// local one, not a constant: the same conditions as trackedRef, apart from the address.
+			if sc.escaped[uintptr(v)] || v.Scope == nil || v.AST.Flags&ast::F_CONST != 0 {
+				continue
+			}
+			// The parallel arrays of the keys: the pointer variable is a slot of its own ("V": it can not be
+			// overwritten by the store of a field or of a dereference path, only by clobber).
+			l.refKeys[uintptr(v)] = l.newVar()
+			l.keyVars = append(l.keyVars, l.refKeys[uintptr(v)])
+			l.keyLast = append(l.keyLast, "V")
+			l.keySlots = append(l.keySlots, nil)
+		}
+		return l
+	}
+
+	fn newBlock(mut *self): int { return self.f.CFG.NewBlock() }
+
+	fn ensure(mut *self) {
+		if self.cur < 0 {
+			self.cur = self.newBlock()
+		}
+	}
+
+	fn jump(mut *self, to: int) {
+		if self.cur >= 0 {
+			self.f.CFG.AddEdge(self.cur, to)
+			self.cur = -1
+		}
+	}
+
+	fn emit(mut *self, op: int, args: ...int): int {
+		self.ensure()
+		return self.f.Emit(self.cur, op, args...)
+	}
+
+	fn unknown(mut *self): int { return self.emit(ssa::OpUnknown) }
+
+	// Registers a variable whose value is not known at the function entry.
+	fn newVar(mut *self): int {
+		id := self.f.NewVar()
+		u := self.f.Emit(self.entry, ssa::OpUnknown)
+		self.f.EmitStore(self.entry, id, u)
+		return id
+	}
+
+	fn store(mut *self, vr: int, val: int) {
+		self.ensure()
+		_, local := self.varPtrs[vr]
+		if local {
+			self.varEpoch++
+		} else {
+			self.epoch++
+		}
+		self.f.EmitStore(self.cur, vr, val)
+	}
+
+	// Returns the number of the stores to the kind of the variable.
+	fn epochOf(*self, local: bool): int {
+		if local {
+			return self.varEpoch
+		}
+		return self.epoch
+	}
+
+	fn load(mut *self, vr: int): int {
+		self.ensure()
+		return self.f.EmitLoad(self.cur, vr)
+	}
+
+	// Forgets all the facts about the memory locations.
+	fn clobber(mut *self) {
+		if len(self.keyVars) == 0 {
+			return
+		}
+		self.epoch++
+		u := self.unknown()
+		for _, kv in self.keyVars {
+			self.f.EmitStore(self.cur, kv, u)
+		}
+	}
+
+	// Forgets the facts about the slots which a store to a field slot can overwrite: the slots
+	// of the same field of any object (it may be the same object), the slots reached through
+	// a dereference (the pointer may point into the object), and the paths which follow a
+	// pointer held in such a slot (the store changes where they lead). Distinct fields never
+	// overlap.
+	fn clobberField(mut *self, last: string) {
+		if len(self.keyVars) == 0 {
+			return
+		}
+		self.epoch++
+		u := self.unknown()
+		for i, l in self.keyLast {
+			mut hit := l == last || l == "*"
+			for _, s in self.keySlots[i] {
+				if s == last || s == "*" {
+					hit = true
+				}
+			}
+			if hit {
+				self.f.EmitStore(self.cur, self.keyVars[i], u)
+			}
+		}
+	}
+
+	// Forgets the facts about the memory locations whose path starts at the variable.
+	fn invalidateRoot(mut *self, root: uintptr) {
+		idxs, ok := self.keyRoots[root]
+		if !ok {
+			return
+		}
+		self.epoch++
+		u := self.unknown()
+		for _, i in idxs {
+			self.f.EmitStore(self.cur, self.keyVars[i], u)
+		}
+	}
+
+	// A dereference of the smart pointer value x succeeded, so the value is not nil any more.
+	//
+	// This is a fact only about the value which was loaded, and it holds only when the dereference is
+	// certain to have run and to have seen the variable as it is now:
+	//
+	//   - the operand is a plain load of a tracked variable or of a memory key (not a call result...),
+	//   - no unsafe code is around (the memory facts are not trustworthy in a statement with calls, noMem: the
+	//     operand of such a read is not a load, so it teaches nothing about the memory; a tracked variable
+	//     is not affected by the calls),
+	//   - the dereference is not in a conditionally evaluated operand (condDepth),
+	//   - no store to the variable's kind of storage happens between the load and the end of the statement
+	//     (epoch and varEpoch, checked by flushFacts).
+	//
+	// The fact is not used by the rest of the statement: the order of the evaluation of the operands of an
+	// expression is not specified in the generated code, so a check which is removed can run before the
+	// check which is kept. flushFacts applies it when the statement has completed.
+	fn learn(mut *self, x: int) {
+		if x < 0 || self.unsafeDepth > 0 || self.condDepth > 0 {
+			return
+		}
+		v := self.f.Values[x]
+		if v.Op != ssa::OpLoadVar {
+			return
+		}
+		self.addFact(v.Var)
+		// The variables which are the same pointer (`s := self`) learn it too. Only the ones which exist:
+		// a variable which is declared later copies the refined value.
+		p, tracked := self.varPtrs[v.Var]
+		if !tracked {
+			return
+		}
+		mut root := p
+		c, aliased := self.ptrs.canon[p]
+		if aliased {
+			root = c
+		}
+		for _, m in self.ptrs.members[root] {
+			id, exists := self.vars[m]
+			if exists && m != p {
+				self.addFact(id)
+			}
+		}
+	}
+
+	fn addFact(mut *self, vr: int) {
+		_, local := self.varPtrs[vr]
+		e := self.epochOf(local)
+		for _, p in self.pending {
+			if p.Var == vr && p.Epoch == e {
+				return
+			}
+		}
+		self.pending = append(self.pending, fact{Var: vr, Epoch: e, Local: local})
+	}
+
+	// Applies the facts which the completed statement taught: the variables are refined to be not nil, as
+	// after the branch of a comparison with nil. It must be called before the stores of the statement, so
+	// that an assignment wins over the fact. A fact is dropped when anything was stored since it was learned
+	// (the variable may hold another value now), or when the statement does not continue.
+	fn flushFacts(mut *self) {
+		if len(self.pending) == 0 {
+			return
+		}
+		if self.cur >= 0 {
+			mut nilv := -1
+			for _, p in self.pending {
+				if p.Epoch != self.epochOf(p.Local) {
+					continue
+				}
+				if nilv < 0 {
+					nilv = self.emit(OpNilC)
+				}
+				self.f.EmitPiVar(self.cur, p.Var, RelNE, nilv)
+			}
+		}
+		self.pending = nil
+	}
+
+	// ---- variables ----
+
+	// Reports whether nobody can reach the memory of the variable but by its name: a local variable
+	// which is not captured, not address-taken and not a reference.
+	fn private(*self, mut v: &sema::Var): bool {
+		if v == nil || v.Scope == nil || self.ptrs.escaped[uintptr(v)] {
+			return false
+		}
+		return v.AST.Flags&ast::F_REFERENCE == 0
+	}
+
+	// Reports whether the variable is an SSA variable of the analysis.
+	fn tracked(*self, mut v: &sema::Var): bool {
+		return (self.private(v) && isSptr(v.Type)) || self.trackedRef(v)
+	}
+
+	// Reports whether the variable is a reference variable which is an SSA variable: a local one (a parameter and
+	// the receiver `*self` included, not a global: any call may assign a global), which nobody can reach but by its
+	// name (not captured, not address-taken, not passed to a mutable reference parameter: escaped).
+	//
+	// Its value is the pointer. The language lets it be initialized with any pointer value and be assigned nil
+	// afterwards, never another pointer, so the object it points to does not change but whether it is nil does:
+	// the assignments the scan sees are the stores of the SSA variable, and the value of every other source is what
+	// the lowering knows about the expression (`&x` is not nil, the rest is unknown).
+	fn trackedRef(*self, mut v: &sema::Var): bool {
+		if !isRefPtr(v) || v.Scope == nil || self.ptrs.escaped[uintptr(v)] || self.ptrs.addrRef[uintptr(v)] {
+			return false
+		}
+		return v.AST.Flags&ast::F_CONST == 0
+	}
+
+	// Returns the SSA variable of the reference variable whose own address is taken, -1 if it is not one (or if
+	// the limit of the keys was reached: then nothing is known about it and its dereferences keep their checks).
+	//
+	// Such a variable is a memory key, not a tracked variable: the address lets code that the function does not
+	// show write the pointer (`unsafe { *&p = &z }`, a call which got the address). Its value is therefore a fact
+	// only until the next operation that may write memory: clobber stores unknown to it, as to every key, at the
+	// calls, the unsafe code, the stores through pointers and the other places which forget the memory facts. The
+	// facts are known before the lowering starts (the scan), so an operation which is met later in the program
+	// text but earlier in the execution (a loop) forgets them too. An assignment to the variable itself (`p = nil`)
+	// is a store of the key (it also forgets all the others, like every assignment to a reference variable).
+	fn refKeyOf(*self, mut v: &sema::Var): int {
+		if v == nil {
+			return -1
+		}
+		id, ok := self.refKeys[uintptr(v)]
+		if !ok {
+			return -1
+		}
+		return id
+	}
+
+	// Reads the value of the exposed reference variable: not in unsafe code, and not where the memory facts are
+	// not trustworthy (a statement with calls: the operands are evaluated in an unspecified order).
+	fn readRefKey(mut *self, kv: int): int {
+		if self.noMem || self.unsafeDepth > 0 {
+			return self.unknown()
+		}
+		return self.load(kv)
+	}
+
+	// Stores the value (-1 for unknown) to the exposed reference variable, if the variable is one.
+	fn storeRefKey(mut *self, mut v: &sema::Var, val: int) {
+		kv := self.refKeyOf(v)
+		if kv < 0 {
+			return
+		}
+		if val < 0 {
+			self.store(kv, self.unknown())
+		} else {
+			self.store(kv, val)
+		}
+	}
+
+	// Returns the SSA variable of the tracked variable.
+	fn varOf(mut *self, mut v: &sema::Var): int {
+		p := uintptr(v)
+		mut id, ok := self.vars[p]
+		if ok {
+			return id
+		}
+		id = self.newVar()
+		self.vars[p] = id
+		self.varPtrs[id] = p
+		return id
+	}
+
+	// Returns the SSA variable of the memory location, -1 if it is not tracked.
+	fn keyOf(*self, mut m: sema::Expr): int {
+		loc, ok := locationOf(m, self.ptrs.canon)
+		if !ok {
+			return -1
+		}
+		idx, found := self.keys[loc.Key]
+		if !found {
+			return -1
+		}
+		return self.keyVars[idx]
+	}
+
+	// Returns the value which is read from the location. The facts about memory are not
+	// used when the statement can change the memory in an unspecified order, or in unsafe code.
+	fn readLocation(mut *self, mut m: sema::Expr): int {
+		if self.noMem || self.unsafeDepth > 0 {
+			return self.unknown()
+		}
+		kv := self.keyOf(m)
+		if kv < 0 {
+			return self.unknown()
+		}
+		return self.load(kv)
+	}
+
+	// Stores the value (-1 for unknown) to the memory location.
+	fn storeLocation(mut *self, mut m: sema::Expr, mut t: &sema::Type, val: int) {
+		if isScalarType(t) && self.unsafeDepth == 0 {
+			// Scalars never overwrite a pointer slot.
+			return
+		}
+		mut v, _ := m.(&sema::Var)
+		if v != nil && self.private(v) {
+			// Nobody else can reach the variable. Only its own paths change.
+			self.invalidateRoot(uintptr(v))
+			if self.tracked(v) {
+				if val < 0 {
+					self.store(self.varOf(v), self.unknown())
+				} else {
+					self.store(self.varOf(v), val)
+				}
+			}
+			return
+		}
+		if v != nil && self.trackedRef(v) {
+			// The reference variable takes the value (nil for the only assignment the language accepts). The
+			// facts about the memory are forgotten below as for any other assignment to a reference variable.
+			if val < 0 {
+				self.store(self.varOf(v), self.unknown())
+			} else {
+				self.store(self.varOf(v), val)
+			}
+		}
+		// Memory which can be reachable by another name.
+		loc, isLoc := locationOf(m, self.ptrs.canon)
+		if isLoc && isSptr(t) && !loc.Bare && loc.Last != "*" && self.unsafeDepth == 0 {
+			// A store of a pointer to a field slot.
+			self.clobberField(loc.Last)
+		} else {
+			self.clobber()
+		}
+		// After the clobber: the assignment to the variable wins over it.
+		self.storeRefKey(v, val)
+		if !isSptr(t) {
+			return
+		}
+		kv := self.keyOf(m)
+		if kv >= 0 {
+			if val < 0 {
+				self.store(kv, self.unknown())
+			} else {
+				self.store(kv, val)
+			}
+		}
+	}
+
+	// Declares the variable with the value (-1 for unknown). Every execution of the declaration creates
+	// a new variable, so the facts about the paths of the old one do not hold.
+	fn declare(mut *self, mut v: &sema::Var, val: int) {
+		if v == nil {
+			return
+		}
+		if isScalarType(v.Type) && self.unsafeDepth == 0 {
+			return
+		}
+		self.ensure()
+		if self.private(v) {
+			self.invalidateRoot(uintptr(v))
+			if self.tracked(v) {
+				if val < 0 {
+					self.store(self.varOf(v), self.unknown())
+				} else {
+					self.store(self.varOf(v), val)
+				}
+			}
+			return
+		}
+		self.clobber()
+		if self.trackedRef(v) {
+			// A new variable on every execution of the declaration.
+			if val < 0 {
+				self.store(self.varOf(v), self.unknown())
+			} else {
+				self.store(self.varOf(v), val)
+			}
+		}
+		// A new variable on every execution of the declaration, whose value is the one it was initialized with
+		// (until the next clobber, see refKeyOf).
+		self.storeRefKey(v, val)
+		if isSptr(v.Type) {
+			kv := self.keyOf(v)
+			if kv >= 0 {
+				if val < 0 {
+					self.store(kv, self.unknown())
+				} else {
+					self.store(kv, val)
+				}
+			}
+		}
+	}
+
+	// ---- scopes and statements ----
+	fn lowerScope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		if s.Traits&sema::ST_DEFER != 0 {
+			// A deferred scope runs when the scope which contains it ends (not at the function exit), so
+			// whatever it assigns (a variable, a field) happens before the statements which follow that scope.
+			// The lowering does not model that exit, so the whole function is left unanalyzed: its checks stay.
+			self.bail = true
+			return
+		}
+		unsafeScope := s.Traits&sema::ST_UNSAFE != 0
+		if unsafeScope {
+			// Unsafe code can do anything to the memory: reinterpret it, write it with raw pointers.
+			self.ensure()
+			self.clobber()
+			self.unsafeDepth++
+		}
+		for (_, mut st) in s.Stmts {
+			if self.bail {
+				break
+			}
+			self.stmt(st)
+		}
+		if unsafeScope {
+			self.unsafeDepth--
+			if self.cur >= 0 {
+				self.clobber()
+			}
+		}
+	}
+
+	// Lowers the statement. The facts which the dereferences of the statement teach are the business of the
+	// statement: the state of the enclosing statement is restored afterwards (a pending fact of it is also
+	// protected by the epoch: the statements which can run in between store to the variables).
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		mut saved := self.pending
+		savedDepth := self.condDepth
+		self.pending = nil
+		self.condDepth = 0
+		self.stmtKind(st)
+		self.pending = saved
+		self.condDepth = savedDepth
+	}
+
+	fn stmtKind(mut *self, mut st: sema::Stmt) {
+		self.noMem = false
+		match type st {
+		| &sema::Scope:
+			self.lowerScope(st.(&sema::Scope))
+		| &sema::Var:
+			self.varDecl(st.(&sema::Var))
+		| &sema::Value:
+			self.valueStmt(st.(&sema::Value))
+		| &sema::Conditional:
+			self.conditional(st.(&sema::Conditional))
+		| &sema::InfIter:
+			self.infIter(st.(&sema::InfIter))
+		| &sema::WhileIter:
+			self.whileIter(st.(&sema::WhileIter))
+		| &sema::RangeIter:
+			self.rangeIter(st.(&sema::RangeIter))
+		| &sema::Continue:
+			mut c := st.(&sema::Continue)
+			t, ok := self.cont[c.It]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Break:
+			mut b := st.(&sema::Break)
+			mut key := b.It
+			if key == 0 {
+				key = b.Match
+			}
+			if key == 0 {
+				key = b.Select
+			}
+			t, ok := self.brk[key]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Label:
+			l := self.labelBlock(uintptr(st.(&sema::Label)))
+			self.jump(l)
+			self.cur = l
+		| &sema::Goto:
+			mut g := st.(&sema::Goto)
+			if g.Label == nil {
+				self.bail = true
+				return
+			}
+			self.jump(self.labelBlock(uintptr(g.Label)))
+		| &sema::Postfix:
+			self.postfix(st.(&sema::Postfix))
+		| &sema::Assign:
+			self.assign(st.(&sema::Assign))
+		| &sema::MultiAssign:
+			self.multiAssign(st.(&sema::MultiAssign))
+		| &sema::Match:
+			self.matchStmt(st.(&sema::Match))
+		| &sema::Fall:
+			t, ok := self.cases[st.(&sema::Fall).DestCase]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Return:
+			self.setNoMem(st.(&sema::Return).Expr)
+			self.expr(st.(&sema::Return).Expr)
+			self.cur = -1
+		| &sema::Select:
+			self.selectStmt(st.(&sema::Select))
+		| &sema::Use:
+			mut u := st.(&sema::Use)
+			if u.Value != nil {
+				self.setNoMem(u.Value.Model)
+				self.value(u.Value)
+			}
+		| &sema::Throw:
+			mut t := st.(&sema::Throw)
+			if t.Error != nil {
+				self.setNoMem(t.Error.Model)
+				self.value(t.Error)
+			}
+			self.cur = -1
+		|:
+			self.bail = true
+		}
+	}
+
+	fn labelBlock(mut *self, p: uintptr): int {
+		mut b, ok := self.labels[p]
+		if ok {
+			return b
+		}
+		b = self.newBlock()
+		self.labels[p] = b
+		return b
+	}
+
+	// Decides whether memory facts can be used while evaluating the expression: if it
+	// contains a call, the evaluation order of its parts is unspecified and a call may
+	// change the memory before or after a location is read.
+	fn setNoMem(mut *self, mut m: sema::Expr) {
+		self.noMem = hasCall(self.ptrs.insp, m)
+	}
+
+	fn varDecl(mut *self, mut v: &sema::Var) {
+		if v.AST.Flags&ast::F_CONST != 0 {
+			return
+		}
+		if v.Value != nil && v.IsInitialized() {
+			self.setNoMem(v.Value.Model)
+			val := self.expr(v.Value.Model)
+			self.flushFacts()
+			self.declare(v, val)
+			return
+		}
+		// Zero value: the nil pointer.
+		if isSptr(v.Type) {
+			self.declare(v, self.emit(OpNilC))
+			return
+		}
+		self.declare(v, -1)
+	}
+
+	fn valueStmt(mut *self, mut v: &sema::Value) {
+		self.setNoMem(v.Model)
+		self.expr(v.Model)
+		self.flushFacts()
+		match type v.Model {
+		| &sema::BuiltinPanicCallExpr:
+			self.cur = -1
+		|:
+		}
+	}
+
+	fn postfix(mut *self, mut p: &sema::Postfix) {
+		self.setNoMem(p.Expr)
+		self.expr(p.Expr)
+		self.flushFacts()
+		// An increment is a scalar store.
+		if self.unsafeDepth > 0 {
+			self.clobber()
+		}
+		// The language does not accept it for a pointer; if it was accepted, nothing is known about the result.
+		mut v, _ := p.Expr.(&sema::Var)
+		if v != nil && self.trackedRef(v) {
+			self.store(self.varOf(v), self.unknown())
+		}
+		self.storeRefKey(v, -1)
+	}
+
+	fn assign(mut *self, mut a: &sema::Assign) {
+		self.setNoMem(a.Left.Model)
+		mut noMemL := self.noMem
+		self.setNoMem(a.Right.Model)
+		self.noMem = self.noMem || noMemL
+		rhs := self.expr(a.Right.Model)
+		self.expr(a.Left.Model)
+		// The facts hold before the store of the statement, which wins over them.
+		self.flushFacts()
+		if a.Op.ID != token::ASSIGN {
+			// Compound assignment: nothing is known about the result.
+			self.storeLocation(a.Left.Model, a.Left.Type, -1)
+			return
+		}
+		self.storeLocation(a.Left.Model, a.Left.Type, rhs)
+	}
+
+	fn multiAssign(mut *self, mut a: &sema::MultiAssign) {
+		self.setNoMem(a.Right)
+		mut n := len(a.Decls)
+		if n == 0 {
+			n = len(a.Left)
+		}
+		mut vals := make([]int, n)
+		for i in vals {
+			vals[i] = -1
+		}
+		mut tuple, _ := a.Right.(&sema::TupleExpr)
+		if tuple != nil && len(tuple.Values) == n {
+			// The values are evaluated first, then the targets are assigned from left to right.
+			for (i, mut tv) in tuple.Values {
+				vals[i] = self.expr(tv.Model)
+			}
+		} else {
+			self.expr(a.Right)
+		}
+		// Only what the right side taught: the targets are evaluated between the stores.
+		self.flushFacts()
+		if len(a.Decls) > 0 {
+			for (i, mut d) in a.Decls {
+				if d == nil {
+					continue
+				}
+				self.declare(d, vals[i])
+			}
+			return
+		}
+		for (i, mut l) in a.Left {
+			if l == nil || l.Model == nil {
+				continue
+			}
+			// The target is evaluated when it is assigned, after the stores of the earlier
+			// targets. The state is the current one.
+			self.expr(l.Model)
+			self.storeLocation(l.Model, l.Type, vals[i])
+		}
+	}
+
+	fn conditional(mut *self, mut c: &sema::Conditional) {
+		merge := self.newBlock()
+		for (_, mut e) in c.Elifs {
+			if e == nil {
+				continue
+			}
+			thenB := self.newBlock()
+			elseB := self.newBlock()
+			self.setNoMem(e.Expr)
+			self.cond(e.Expr, thenB, elseB)
+			self.cur = thenB
+			self.lowerScope(e.Scope)
+			self.jump(merge)
+			self.cur = elseB
+		}
+		if c.Default != nil {
+			self.lowerScope(c.Default.Scope)
+		}
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	fn infIter(mut *self, mut it: &sema::InfIter) {
+		header := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn whileIter(mut *self, mut it: &sema::WhileIter) {
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		if it.Expr != nil {
+			self.setNoMem(it.Expr)
+			self.cond(it.Expr, body, exit)
+		} else {
+			self.jump(body)
+		}
+		mut next := header
+		if it.Next != nil {
+			next = self.newBlock()
+		}
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = next
+		self.cur = body
+		self.lowerScope(it.Scope)
+		if it.Next != nil {
+			self.jump(next)
+			self.cur = next
+			self.stmt(it.Next)
+		}
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn rangeIter(mut *self, mut it: &sema::RangeIter) {
+		self.setNoMem(it.Expr.Model)
+		self.expr(it.Expr.Model)
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		// The loop may stop before every iteration; the body is entered
+		// with new variables each time.
+		self.f.CFG.AddEdge(header, body)
+		self.f.CFG.AddEdge(header, exit)
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.cur = body
+		self.noMem = false
+		if it.KeyA != nil {
+			self.declare(it.KeyA, -1)
+		}
+		if it.KeyB != nil {
+			self.declare(it.KeyB, -1)
+		}
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn matchStmt(mut *self, mut m: &sema::Match) {
+		exit := self.newBlock()
+		self.brk[uintptr(m)] = exit
+		self.setNoMem(m.Expr.Model)
+		// Case bodies.
+		mut bodies := make([]int, len(m.Cases))
+		for i in bodies {
+			bodies[i] = self.newBlock()
+			self.cases[uintptr(m.Cases[i])] = bodies[i]
+		}
+		mut defBody := exit
+		if m.Default != nil {
+			defBody = self.newBlock()
+			self.cases[uintptr(m.Default)] = defBody
+		}
+		isBool := m.Expr.Constant != nil && m.Expr.Constant.IsBool()
+		typeMatch := m.Flags&sema::F_TYPE != 0
+		if !isBool && !typeMatch {
+			self.expr(m.Expr.Model)
+		}
+		for (i, mut c) in m.Cases {
+			for (_, mut e) in c.Exprs {
+				next := self.newBlock()
+				self.setNoMem(e.Model)
+				if isBool {
+					self.cond(e.Model, bodies[i], next)
+				} else {
+					if !typeMatch {
+						self.expr(e.Model)
+					}
+					self.opaqueBranch(bodies[i], next)
+				}
+				self.cur = next
+			}
+		}
+		self.jump(defBody)
+		for (i, mut c) in m.Cases {
+			self.cur = bodies[i]
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if m.Default != nil {
+			self.cur = defBody
+			self.lowerScope(m.Default.Scope)
+			self.jump(exit)
+		}
+		self.cur = exit
+	}
+
+	fn selectStmt(mut *self, mut s: &sema::Select) {
+		exit := self.newBlock()
+		self.brk[uintptr(s)] = exit
+		self.ensure()
+		self.clobber()
+		disp := self.cur
+		self.cur = -1
+		for (_, mut c) in s.Cases {
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			if c.Stmt != nil {
+				self.stmt(c.Stmt)
+			}
+			self.ensure()
+			self.clobber()
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if s.Default != nil {
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			self.lowerScope(s.Default.Scope)
+			self.jump(exit)
+		}
+		if len(s.Cases) == 0 && s.Default == nil {
+			self.f.CFG.AddEdge(disp, exit)
+		}
+		self.cur = exit
+	}
+
+	// ---- conditions ----
+	fn opaqueBranch(mut *self, t: int, f: int) {
+		self.ensure()
+		self.f.CFG.AddEdge(self.cur, t)
+		self.f.CFG.AddEdge(self.cur, f)
+		self.cur = -1
+	}
+
+	// Reports whether the expression model is the nil constant.
+	fn isNilModel(mut m: sema::Expr): bool {
+		mut c, ok := m.(&constant::Const)
+		return ok && c.IsNil()
+	}
+
+	// Reports whether the operand of a comparison is a smart pointer, a reference variable or the nil constant.
+	fn isPtrOperand(mut v: &sema::OperandExpr): bool {
+		return lowerer.isNilModel(v.Model) || isSptr(v.Type) || isRefPtrModel(v.Model)
+	}
+
+	// Lowers the boolean expression as control flow. Control continues in the block t when
+	// the expression is true, otherwise in the block f.
+	// Logical operators are lowered with their short-circuit evaluation order, so the
+	// right operand only sees the facts which hold when the left operand allowed to evaluate it.
+	fn cond(mut *self, mut m: sema::Expr, t: int, f: int) {
+		match type m {
+		| &sema::BinaryExpr:
+			mut b := m.(&sema::BinaryExpr)
+			tok := b.Op.ID
+			if tok == token::LAND {
+				mid := self.newBlock()
+				self.cond(b.Left.Model, mid, f)
+				self.cur = mid
+				self.condDepth++
+				self.cond(b.Right.Model, t, f)
+				self.condDepth--
+				return
+			}
+			if tok == token::LOR {
+				mid := self.newBlock()
+				self.cond(b.Left.Model, t, mid)
+				self.cur = mid
+				self.condDepth++
+				self.cond(b.Right.Model, t, f)
+				self.condDepth--
+				return
+			}
+			if (tok == token::EQL || tok == token::NEQ) &&
+				lowerer.isPtrOperand(b.Left) && lowerer.isPtrOperand(b.Right) {
+				mut lv := self.expr(b.Left.Model)
+				mut rv := self.expr(b.Right.Model)
+				if lv < 0 {
+					lv = self.unknown()
+				}
+				if rv < 0 {
+					rv = self.unknown()
+				}
+				self.branchCompare(tok, lv, rv, t, f)
+				return
+			}
+		| &sema::UnaryExpr:
+			mut u := m.(&sema::UnaryExpr)
+			if u.Op != nil && u.Op.ID == token::NOT {
+				self.cond(u.Expr.Model, f, t)
+				return
+			}
+		| &constant::Const:
+			mut c := m.(&constant::Const)
+			if c.IsBool() {
+				if c.ReadBool() {
+					self.jump(t)
+				} else {
+					self.jump(f)
+				}
+				return
+			}
+		| &sema::FuncCallExpr:
+			mut fc := m.(&sema::FuncCallExpr)
+			if len(fc.Args) == 1 && fc.Func != nil &&
+				(fc.Func == meta::Program.Intrinsic.Likely || fc.Func == meta::Program.Intrinsic.Unlikely) {
+				self.cond(fc.Args[0], t, f)
+				return
+			}
+		|:
+		}
+		self.expr(m)
+		self.opaqueBranch(t, f)
+	}
+
+	// Emits the refinement of the variable which was loaded as the value val.
+	fn emitPi(mut *self, block: int, val: int, rel: i64, other: int) {
+		v := self.f.Values[val]
+		if v.Op != ssa::OpLoadVar {
+			return
+		}
+		self.f.EmitPiVar(block, v.Var, rel, other)
+	}
+
+	// Lowers the comparison of two pointers with refinement of the compared variables
+	// on each branch edge. Every edge has a block of its own, which has the branch block
+	// as the only predecessor, so the refinements can not leak to other paths.
+	fn branchCompare(mut *self, tok: int, lv: int, rv: int, t: int, f: int) {
+		self.ensure()
+		mut rel := RelEQ
+		if tok == token::NEQ {
+			rel = RelNE
+		}
+		et := self.newBlock()
+		ef := self.newBlock()
+		self.f.CFG.AddEdge(self.cur, et)
+		self.f.CFG.AddEdge(self.cur, ef)
+		self.emitPi(et, lv, rel, rv)
+		self.emitPi(et, rv, rel, lv)
+		nrel := negateRel(rel)
+		self.emitPi(ef, lv, nrel, rv)
+		self.emitPi(ef, rv, nrel, lv)
+		self.f.CFG.AddEdge(et, t)
+		self.f.CFG.AddEdge(ef, f)
+		self.cur = -1
+	}
+}

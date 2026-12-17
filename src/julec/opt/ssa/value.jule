@@ -1,0 +1,165 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Core operations of the SSA values.
+// Analysis-specific operations must start from OpUserBase.
+const (
+	OpInvalid = iota
+
+	// Phi node. Args[i] is the value flowing in from Preds[i] of the block.
+	// An argument of -1 means the corresponding predecessor is unreachable.
+	OpPhi
+
+	// Copy of Args[0].
+	OpCopy
+
+	// Integer constant, the value is stored in Aux.
+	OpConst
+
+	// Opaque value, nothing is known about it.
+	// Used for function arguments, call results, memory loads and so on.
+	OpUnknown
+
+	// Pre-SSA only: reads the current value of the variable Var.
+	OpLoadVar
+
+	// Pre-SSA only: assigns Args[0] to the variable Var.
+	OpStoreVar
+
+	// Pre-SSA only: refinement of the variable Var by a relation (Aux) with
+	// the value Args[0]. It is rewritten to OpPi by the construction.
+	OpPiVar
+
+	// Refinement node (a "pi" node of the extended SSA form).
+	// Args[0] is the refined value, Args[1] is the value it was compared with
+	// and Aux is the relation code, as: "this value (Rel) Args[1]". Optional
+	// further operands are interpreted by the analysis.
+	// The value is equal to Args[0], but it additionally carries the
+	// knowledge that the relation holds. It is created for the code
+	// regions which are only reachable when the relation is true.
+	OpPi
+
+	// First operation code which is free for the analyses.
+	OpUserBase
+)
+
+// SSA value.
+//
+// Every value has a unique identity within its function (ID), which is the
+// index of the value in Func.Values and never changes. Values are never
+// renumbered; removed values are only marked as Dead.
+struct Value {
+	ID:    int
+	Op:    int
+	Block: int
+	Args:  []int
+	Aux:   i64
+	Aux2:  i64
+
+	// Pre-SSA variable of the value. For phi values, it is the variable
+	// that the phi was placed for.
+	Var: int
+
+	// Bit-size of the integer type of the value, 0 if value is not an integer.
+	Bits: int
+
+	// Signedness of the integer type of the value.
+	Signed: bool
+
+	// Value was removed from the function, such as a load which was replaced
+	// by the reaching definition, or a trivial phi.
+	Dead: bool
+}
+
+// Function in SSA form (or in pre-SSA form before the Construct call).
+struct Func {
+	CFG:     &CFG
+	Values:  []&Value
+	NumVars: int
+
+	// Dominator tree, available after Construct.
+	Dom: &DomTree
+
+	// Users[v] are the values which use v as an operand, available after
+	// Construct or ComputeUsers. Phis are included, branch conditions are not.
+	Users: [][]int
+}
+
+impl Func {
+	// Returns new empty function.
+	fn New(): &Func {
+		return &Func{CFG: CFG.New()}
+	}
+
+	// Allocates a new variable identity for pre-SSA form.
+	fn NewVar(mut *self): int {
+		v := self.NumVars
+		self.NumVars++
+		return v
+	}
+
+	// Creates a new value at the end of the block and returns its identity.
+	fn Emit(mut *self, block: int, op: int, args: ...int): int {
+		id := self.newValue(block, op, args)
+		mut b := self.CFG.Blocks[block]
+		b.Values = append(b.Values, id)
+		return id
+	}
+
+	fn newValue(mut *self, block: int, op: int, args: []int): int {
+		id := len(self.Values)
+		mut v := &Value{ID: id, Op: op, Block: block, Var: -1}
+		v.Args = append(make([]int, 0, len(args)), args...)
+		self.Values = append(self.Values, v)
+		return id
+	}
+
+	// Emits an integer constant.
+	fn EmitConst(mut *self, block: int, x: i64): int {
+		id := self.Emit(block, OpConst)
+		self.Values[id].Aux = x
+		return id
+	}
+
+	// Emits a load of the pre-SSA variable.
+	fn EmitLoad(mut *self, block: int, variable: int): int {
+		id := self.Emit(block, OpLoadVar)
+		self.Values[id].Var = variable
+		return id
+	}
+
+	// Emits a store to the pre-SSA variable.
+	fn EmitStore(mut *self, block: int, variable: int, value: int): int {
+		id := self.Emit(block, OpStoreVar, value)
+		self.Values[id].Var = variable
+		return id
+	}
+
+	// Emits a refinement of the pre-SSA variable by the given relation with other.
+	fn EmitPiVar(mut *self, block: int, variable: int, rel: i64, other: int): int {
+		id := self.Emit(block, OpPiVar, other)
+		self.Values[id].Var = variable
+		self.Values[id].Aux = rel
+		return id
+	}
+
+	// Computes the user lists of the live values.
+	fn ComputeUsers(mut *self) {
+		mut users := make([][]int, len(self.Values))
+		for _, b in self.CFG.Blocks {
+			for _, id in b.Values {
+				v := self.Values[id]
+				if v.Dead {
+					continue
+				}
+				for _, a in v.Args {
+					if a >= 0 {
+						users[a] = append(users[a], id)
+					}
+				}
+			}
+		}
+		self.Users = users
+	}
+}

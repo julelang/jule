@@ -1,0 +1,43 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Abstract domain of the dynamic type assertion elimination: the dynamic type of the
+// interface values (any, type enums and traits).
+//
+// A state is an int. The lattice is flat:
+//
+//	Bottom  (0)   no value, the value is never computed (unreachable code)
+//	Nil     (1)   the value is always the nil interface
+//	Unknown (2)   nothing is known
+//	3 + k         the value is never nil and always holds the fact number k: a value of the concrete
+//	              type facts[k].Typ which was converted to the interface facts[k].Iface
+//
+// Join (the merge of paths, phi) of two different states which are not Bottom is Unknown, so a fact
+// survives a merge only if every incoming path has exactly the same fact. The height of the lattice
+// is 2, every monotone iteration terminates without widening.
+//
+// An assertion can be proven only for an operand whose state is a fact which matches the assertion
+// (see fact.matches). Bottom is NOT enough: a value which never got a state is not a proof.
+const (
+	Bottom:  int = 0
+	Nil:     int = 1
+	Unknown: int = 2
+
+	// The first state of the facts.
+	firstFact: int = 3
+)
+
+// Returns the join of two states: the state of a value which is either of them.
+fn join(a: int, b: int): int {
+	if a == Bottom {
+		return b
+	}
+	if b == Bottom {
+		return a
+	}
+	if a == b {
+		return a
+	}
+	return Unknown
+}

@@ -1,0 +1,186 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+/// Package ssa provides the reusable building blocks of the temporary,
+/// analysis-only SSA form used by julec's middle-end analyses:
+///
+///   - control-flow graph with stable block identities
+///   - dominator tree and dominance frontiers
+///   - an SSA value store with def-use information
+///   - SSA construction (iterated dominance frontier phi placement and renaming)
+///   - a small worklist utility
+///
+/// The package knows nothing about the semantic HIR or about any abstract domain.
+/// Analyses (such as the bounds-check-elimination analysis) build a Func in
+/// "pre-SSA" form using variable load/store pseudo-operations, call Construct,
+/// and then run their own transfer functions on the resulting values.
+
+// Basic block of the control-flow graph.
+//
+// Block identities (ID) are dense, stable and equal to the index of
+// the block in CFG.Blocks. Edges are stored in both directions.
+// The position of a predecessor in Preds is the operand index of
+// this predecessor in all phi values of the block.
+//
+// For conditional branches (len(Succs) == 2 and Ctrl != -1), Succs[0] is the
+// target for the true case and Succs[1] is the target for the false case.
+struct Block {
+	ID:    int
+	Preds: []int
+	Succs: []int
+
+	// For each successor edge i, SuccIdx[i] is the index of this block
+	// in the Preds collection of Succs[i]. It identifies the exact edge
+	// even when more than one edge connects the same pair of blocks.
+	SuccIdx: []int
+
+	// Values of the block in execution order. Phis come first.
+	Values: []int
+
+	// Branch condition value, -1 if the block does not end with
+	// a conditional branch.
+	Ctrl: int
+}
+
+// Control-flow graph.
+struct CFG {
+	Blocks: []&Block
+	Entry:  int
+}
+
+impl CFG {
+	// Returns new empty CFG.
+	fn New(): &CFG {
+		return &CFG{Entry: -1}
+	}
+
+	// Creates and returns a new block identity.
+	// The first created block becomes the entry block.
+	fn NewBlock(mut *self): int {
+		id := len(self.Blocks)
+		self.Blocks = append(self.Blocks, &Block{ID: id, Ctrl: -1})
+		if self.Entry == -1 {
+			self.Entry = id
+		}
+		return id
+	}
+
+	// Returns count of the blocks.
+	fn Len(*self): int { return len(self.Blocks) }
+
+	// Adds an edge from block |from| to block |to|.
+	// Returns the predecessor index of the edge in the |to| block.
+	fn AddEdge(mut *self, from: int, to: int): int {
+		mut f := self.Blocks[from]
+		mut t := self.Blocks[to]
+		pi := len(t.Preds)
+		t.Preds = append(t.Preds, from)
+		f.Succs = append(f.Succs, to)
+		f.SuccIdx = append(f.SuccIdx, pi)
+		return pi
+	}
+
+	// Reports whether the block has no successors.
+	fn IsExit(*self, b: int): bool { return len(self.Blocks[b].Succs) == 0 }
+
+	// Returns the reachability of blocks from the entry block.
+	fn Reachable(*self): []bool {
+		mut seen := make([]bool, len(self.Blocks))
+		if self.Entry < 0 {
+			return seen
+		}
+		mut stack := make([]int, 0, 16)
+		stack = append(stack, self.Entry)
+		seen[self.Entry] = true
+		for len(stack) > 0 {
+			b := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, s in self.Blocks[b].Succs {
+				if !seen[s] {
+					seen[s] = true
+					stack = append(stack, s)
+				}
+			}
+		}
+		return seen
+	}
+
+	// Returns the reachable blocks in reverse postorder.
+	// Reverse postorder visits a block before its successors,
+	// except for the back edges. It is the preferred order for forward analyses.
+	fn ReversePostorder(*self): []int {
+		n := len(self.Blocks)
+		mut order := make([]int, 0, n)
+		if self.Entry < 0 {
+			return order
+		}
+		mut seen := make([]bool, n)
+		mut nextSucc := make([]int, n)
+		mut stack := make([]int, 0, 16)
+		stack = append(stack, self.Entry)
+		seen[self.Entry] = true
+		for len(stack) > 0 {
+			b := stack[len(stack)-1]
+			succs := self.Blocks[b].Succs
+			if nextSucc[b] < len(succs) {
+				s := succs[nextSucc[b]]
+				nextSucc[b]++
+				if !seen[s] {
+					seen[s] = true
+					stack = append(stack, s)
+				}
+				continue
+			}
+			order = append(order, b)
+			stack = stack[:len(stack)-1]
+		}
+		// Reverse the postorder.
+		mut i := 0
+		mut j := len(order) - 1
+		for i < j; i, j = i+1, j-1 {
+			order[i], order[j] = order[j], order[i]
+		}
+		return order
+	}
+}
+
+// Worklist of integer items without duplicates.
+// Items are processed in first-in-first-out order.
+struct Worklist {
+	items:  []int
+	head:   int
+	queued: []bool
+}
+
+impl Worklist {
+	// Returns new worklist which can hold items in range [0, n).
+	fn New(n: int): &Worklist {
+		return &Worklist{queued: make([]bool, n)}
+	}
+
+	// Pushes item if it is not already in the worklist.
+	fn Push(mut *self, x: int) {
+		if self.queued[x] {
+			return
+		}
+		self.queued[x] = true
+		self.items = append(self.items, x)
+	}
+
+	// Reports whether the worklist is empty.
+	fn Empty(*self): bool { return self.head >= len(self.items) }
+
+	// Pops the oldest item. The worklist must not be empty.
+	fn Pop(mut *self): int {
+		x := self.items[self.head]
+		self.head++
+		self.queued[x] = false
+		if self.head > 1024 && self.head*2 > len(self.items) {
+			// Compact the consumed prefix.
+			self.items = append(make([]int, 0, len(self.items)-self.head), self.items[self.head:]...)
+			self.head = 0
+		}
+		return x
+	}
+}

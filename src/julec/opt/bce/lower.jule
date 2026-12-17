@@ -1,0 +1,1054 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj"
+use "julec/obj/meta"
+use "julec/opt/ssa"
+use "std/jule/ast"
+use "std/jule/constant"
+use "std/jule/sema"
+use "std/jule/token"
+
+// Operations of the bounds-check analysis, on top of the generic SSA operations.
+const (
+	OpAdd: int = ssa::OpUserBase + iota
+	OpSub
+	OpMul
+	OpDiv
+	OpRem
+	OpAnd
+	OpOr
+	OpXor
+	OpShl
+	OpShr
+
+	// Integer conversion of Args[0] to the type of the value.
+	OpConv
+
+	// Length of a slice or string which is not known: a value in [0, MaxInt].
+	OpLenUnknown
+
+	// Length of a memory location (field, dereference, global): Args[0] is the memory
+	// version and Aux is the location key. Two such values with the same key and the
+	// same memory version are the same number.
+	OpMemLen
+
+	// Args[0] which is known to be non-negative after this point (a successful make).
+	OpNonNeg
+
+	// Length of a slice expression Args[0][Args[1]:Args[2]] hmm: Args[0]-Args[1]
+	// where the slicing succeeded, so 0 <= Args[1] <= Args[0].
+	OpSubChecked
+
+	// Length of the concatenation or append: Args[0] + Args[1] (cannot wrap, lengths
+	// are bounded by the address space).
+	OpLenAdd
+
+	// Index of a range iteration over a collection of length Args[0]: in [0, Args[0]-1].
+	OpRangeIdx
+
+	// An indexing operation. Args[0] is the index and Args[1] is the length of the
+	// collection (-1 for arrays, in which case the static length is Aux).
+	OpSite
+)
+
+// Indexing operation to decide on.
+struct Site {
+	Expr: &sema::IndexingExpr
+	Val:  int // OpSite value.
+}
+
+// Pending refinement that holds after a successful index operation.
+struct guard {
+	idxVar: int // Variable backing the index, -1 if none.
+	idxOff: i64 // The index is idxVar+idxOff.
+	idxGrd: int // Guard value of the offset arithmetic, -1 if none.
+	lenVar: int // Variable backing the length, -1 if none.
+	idxVal: int // Value of the index expression.
+	lenVal: int // Value of the length, -1 for arrays.
+	arrayN: i64
+}
+
+// Description of an operand which can be refined by a branch.
+struct operand {
+	ok:    bool
+	vr:    int
+	off:   i64
+	guard: int
+}
+
+// Lowers a function body into a pre-SSA ssa::Func.
+struct lowerer {
+	f:    &ssa::Func
+	cur:  int
+	ptrs: &scanner
+
+	entry:   int
+	vars:    map[uintptr]int
+	lens:    map[uintptr]int
+	mem:     int
+	memKeys: map[string]int
+
+	brk:    map[uintptr]int
+	cont:   map[uintptr]int
+	labels: map[uintptr]int
+	cases:  map[uintptr]int
+
+	sites:   []Site
+	pend:    []guard
+	noMem:   bool // Memory length reads are not trustworthy in the current statement.
+	bail:    bool
+	entered: bool // The body of the function was entered (see lowerScope).
+	intBits: int
+	zero:    int
+}
+
+impl lowerer {
+	fn new(mut sc: &scanner): &lowerer {
+		mut l := &lowerer{
+			f:       ssa::Func.New(),
+			ptrs:    sc,
+			vars:    make(map[uintptr]int),
+			lens:    make(map[uintptr]int),
+			memKeys: make(map[string]int),
+			brk:     make(map[uintptr]int),
+			cont:    make(map[uintptr]int),
+			labels:  make(map[uintptr]int),
+			cases:   make(map[uintptr]int),
+			zero:    -1,
+		}
+		l.intBits = bitsOf("int")
+		l.entry = l.f.CFG.NewBlock()
+		body := l.f.CFG.NewBlock()
+		l.f.CFG.AddEdge(l.entry, body)
+		l.cur = body
+		l.mem = l.f.NewVar()
+		return l
+	}
+
+	fn intType(*self): intTy { return intTy{Bits: self.intBits, Signed: true, Ok: true} }
+
+	fn newBlock(mut *self): int { return self.f.CFG.NewBlock() }
+
+	fn ensure(mut *self) {
+		if self.cur < 0 {
+			self.cur = self.newBlock()
+		}
+	}
+
+	fn jump(mut *self, to: int) {
+		if self.cur >= 0 {
+			self.f.CFG.AddEdge(self.cur, to)
+			self.cur = -1
+		}
+	}
+
+	fn setTy(mut *self, id: int, ty: intTy) {
+		mut v := self.f.Values[id]
+		v.Bits = ty.Bits
+		v.Signed = ty.Signed
+	}
+
+	fn emit(mut *self, op: int, ty: intTy, args: ...int): int {
+		self.ensure()
+		id := self.f.Emit(self.cur, op, args...)
+		self.setTy(id, ty)
+		return id
+	}
+
+	fn constant(mut *self, x: i64, ty: intTy): int {
+		self.ensure()
+		id := self.f.EmitConst(self.cur, x)
+		self.setTy(id, ty)
+		return id
+	}
+
+	fn zeroVal(mut *self): int {
+		return self.constant(0, self.intType())
+	}
+
+	fn unknown(mut *self, ty: intTy): int { return self.emit(ssa::OpUnknown, ty) }
+
+	fn clobber(mut *self) {
+		self.ensure()
+		u := self.f.Emit(self.cur, ssa::OpUnknown)
+		self.f.EmitStore(self.cur, self.mem, u)
+	}
+
+	// ---- variables ----
+
+	// Registers a variable whose value is not known at the function entry.
+	fn newVar(mut *self, ty: intTy, isLen: bool): int {
+		id := self.f.NewVar()
+		let mut u: int
+		if isLen {
+			u = self.f.Emit(self.entry, OpLenUnknown)
+			self.setTy(u, self.intType())
+		} else {
+			u = self.f.Emit(self.entry, ssa::OpUnknown)
+			self.setTy(u, ty)
+		}
+		self.f.EmitStore(self.entry, id, u)
+		return id
+	}
+
+	fn trackable(*self, mut v: &sema::Var): bool {
+		if v == nil || v.Scope == nil || self.ptrs.escaped[uintptr(v)] {
+			return false
+		}
+		return v.AST.Flags&ast::F_REFERENCE == 0
+	}
+
+	// Returns the variable which holds the integer value of v, or -1 if it is not tracked.
+	fn varOf(mut *self, mut v: &sema::Var): int {
+		if !self.trackable(v) {
+			return -1
+		}
+		p := uintptr(v)
+		mut id, ok := self.vars[p]
+		if ok {
+			return id
+		}
+		ty := intTypeOf(v.Type)
+		if !ty.Ok {
+			return -1
+		}
+		id = self.newVar(ty, false)
+		self.vars[p] = id
+		return id
+	}
+
+	// Returns the shadow variable which holds the length of the slice or string variable.
+	fn lenVarOf(mut *self, mut v: &sema::Var): int {
+		if !self.trackable(v) || !isLenTracked(v.Type) {
+			return -1
+		}
+		p := uintptr(v)
+		mut id, ok := self.lens[p]
+		if ok {
+			return id
+		}
+		id = self.newVar(self.intType(), true)
+		self.lens[p] = id
+		return id
+	}
+
+	// Redefines the variable by the value.
+	fn store(mut *self, vr: int, val: int) {
+		self.dropPend(vr)
+		self.ensure()
+		self.f.EmitStore(self.cur, vr, val)
+	}
+
+	fn load(mut *self, vr: int): int {
+		self.ensure()
+		return self.f.EmitLoad(self.cur, vr)
+	}
+
+	// Assigns the unknown value to the target variable of unknown assignment.
+	fn storeUnknown(mut *self, mut v: &sema::Var) {
+		vr := self.varOf(v)
+		if vr >= 0 {
+			self.store(vr, self.unknown(intTypeOf(v.Type)))
+			return
+		}
+		lv := self.lenVarOf(v)
+		if lv >= 0 {
+			self.store(lv, self.emit(OpLenUnknown, self.intType()))
+			return
+		}
+		if !isScalarType(v.Type) {
+			self.clobber()
+		}
+	}
+
+	// Assigns value (and length) to the variable declared or assigned.
+	fn storeVar(mut *self, mut v: &sema::Var, val: int, lenVal: int) {
+		vr := self.varOf(v)
+		if vr >= 0 {
+			if val < 0 {
+				self.store(vr, self.unknown(intTypeOf(v.Type)))
+			} else {
+				self.store(vr, val)
+			}
+			return
+		}
+		lv := self.lenVarOf(v)
+		if lv >= 0 {
+			if lenVal < 0 {
+				self.store(lv, self.emit(OpLenUnknown, self.intType()))
+			} else {
+				self.store(lv, lenVal)
+			}
+			return
+		}
+		if !isScalarType(v.Type) {
+			self.clobber()
+		}
+	}
+
+	// Converts the value to the int type if it is of another integer type.
+	fn toInt(mut *self, val: int, from: intTy): int {
+		it := self.intType()
+		if from.Ok && from.Bits == it.Bits && from.Signed == it.Signed {
+			return val
+		}
+		return self.emit(OpConv, it, val)
+	}
+
+	// ---- memory lengths ----
+	fn memLen(mut *self, mut m: sema::Expr): int {
+		if self.noMem {
+			return self.emit(OpLenUnknown, self.intType())
+		}
+		key := memKey(m)
+		if key == "" {
+			return self.emit(OpLenUnknown, self.intType())
+		}
+		// Variables which are tracked by SSA are not memory locations.
+		match type m {
+		| &sema::Var:
+			mut v := m.(&sema::Var)
+			if self.trackable(v) && (intTypeOf(v.Type).Ok || isLenTracked(v.Type)) {
+				return self.emit(OpLenUnknown, self.intType())
+			}
+		|:
+		}
+		mut kid, ok := self.memKeys[key]
+		if !ok {
+			kid = len(self.memKeys)
+			self.memKeys[key] = kid
+		}
+		mv := self.load(self.mem)
+		id := self.emit(OpMemLen, self.intType(), mv)
+		self.f.Values[id].Aux = i64(kid)
+		return id
+	}
+
+	// ---- scopes and statements ----
+	fn lowerScope(mut *self, mut s: &sema::Scope) {
+		if s == nil {
+			return
+		}
+		// The first scope is the body of the function (the lowerer is created for one function, a closure has its own).
+		body := !self.entered
+		self.entered = true
+		if s.Traits&sema::ST_DEFER != 0 {
+			// A deferred scope runs when the scope which contains it ends, not at the function exit: whatever it
+			// assigns happens before the statements which follow that scope. This lowering does not model that
+			// exit, so the facts proven before it could be used after it. The whole function is left unanalyzed:
+			// all its checks stay. (The deferred scopes of the body of the function are skipped below.)
+			self.bail = true
+			return
+		}
+		for (_, mut st) in s.Stmts {
+			if self.bail {
+				return
+			}
+			if body {
+				// A deferred scope which is a statement of the body runs when the function ends: no statement of
+				// the function follows it. Its own code is not lowered, so its checks stay.
+				mut d, ok := st.(&sema::Scope)
+				if ok && d != nil && d.Traits&sema::ST_DEFER != 0 {
+					continue
+				}
+			}
+			self.stmt(st)
+			self.flush()
+		}
+	}
+
+	fn stmt(mut *self, mut st: sema::Stmt) {
+		match type st {
+		| &sema::Scope:
+			self.lowerScope(st.(&sema::Scope))
+		| &sema::Var:
+			self.varDecl(st.(&sema::Var))
+		| &sema::Value:
+			self.valueStmt(st.(&sema::Value))
+		| &sema::Conditional:
+			self.conditional(st.(&sema::Conditional))
+		| &sema::InfIter:
+			self.infIter(st.(&sema::InfIter))
+		| &sema::WhileIter:
+			self.whileIter(st.(&sema::WhileIter))
+		| &sema::RangeIter:
+			self.rangeIter(st.(&sema::RangeIter))
+		| &sema::Continue:
+			mut c := st.(&sema::Continue)
+			t, ok := self.cont[c.It]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Break:
+			mut b := st.(&sema::Break)
+			mut key := b.It
+			if key == 0 {
+				key = b.Match
+			}
+			if key == 0 {
+				key = b.Select
+			}
+			t, ok := self.brk[key]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Label:
+			l := self.labelBlock(uintptr(st.(&sema::Label)))
+			self.jump(l)
+			self.cur = l
+		| &sema::Goto:
+			mut g := st.(&sema::Goto)
+			if g.Label == nil {
+				self.bail = true
+				return
+			}
+			self.jump(self.labelBlock(uintptr(g.Label)))
+		| &sema::Postfix:
+			self.postfix(st.(&sema::Postfix))
+		| &sema::Assign:
+			self.assign(st.(&sema::Assign))
+		| &sema::MultiAssign:
+			self.multiAssign(st.(&sema::MultiAssign))
+		| &sema::Match:
+			self.matchStmt(st.(&sema::Match))
+		| &sema::Fall:
+			t, ok := self.cases[st.(&sema::Fall).DestCase]
+			if !ok {
+				self.bail = true
+				return
+			}
+			self.jump(t)
+		| &sema::Return:
+			self.setNoMem(st.(&sema::Return).Expr)
+			self.expr(st.(&sema::Return).Expr, nil)
+			self.cur = -1
+		| &sema::Select:
+			self.selectStmt(st.(&sema::Select))
+		| &sema::Use:
+			mut u := st.(&sema::Use)
+			if u.Value != nil {
+				self.setNoMem(u.Value.Model)
+				self.value(u.Value)
+			}
+		| &sema::Throw:
+			mut t := st.(&sema::Throw)
+			if t.Error != nil {
+				self.setNoMem(t.Error.Model)
+				self.value(t.Error)
+			}
+			self.cur = -1
+		|:
+			self.bail = true
+		}
+	}
+
+	fn labelBlock(mut *self, p: uintptr): int {
+		mut b, ok := self.labels[p]
+		if ok {
+			return b
+		}
+		b = self.newBlock()
+		self.labels[p] = b
+		return b
+	}
+
+	// Decides whether memory lengths can be used while evaluating the expression: if it
+	// contains a call, the evaluation order of its parts is unspecified and a call may
+	// change the memory before or after a length is read.
+	fn setNoMem(mut *self, mut m: sema::Expr) {
+		self.noMem = hasCall(self.ptrs.insp, m)
+	}
+
+	fn varDecl(mut *self, mut v: &sema::Var) {
+		if v.AST.Flags&ast::F_CONST != 0 {
+			return
+		}
+		if v.Value != nil && v.IsInitialized() {
+			self.setNoMem(v.Value.Model)
+			val, lenVal := self.exprLen(v.Value.Model, v.Value.Type)
+			self.storeVar(v, val, lenVal)
+			return
+		}
+		// Zero value.
+		ty := intTypeOf(v.Type)
+		if ty.Ok {
+			vr := self.varOf(v)
+			if vr >= 0 {
+				self.store(vr, self.constant(0, ty))
+				return
+			}
+		}
+		lv := self.lenVarOf(v)
+		if lv >= 0 {
+			self.store(lv, self.constant(0, self.intType()))
+			return
+		}
+		if !isScalarType(v.Type) {
+			self.clobber()
+		}
+	}
+
+	fn valueStmt(mut *self, mut v: &sema::Value) {
+		self.setNoMem(v.Model)
+		self.expr(v.Model, v.Type)
+		match type v.Model {
+		| &sema::BuiltinPanicCallExpr:
+			self.cur = -1
+		|:
+		}
+	}
+
+	fn postfix(mut *self, mut p: &sema::Postfix) {
+		self.setNoMem(p.Expr)
+		mut v, _ := p.Expr.(&sema::Var)
+		if v != nil {
+			vr := self.varOf(v)
+			if vr >= 0 {
+				ty := intTypeOf(v.Type)
+				cur := self.load(vr)
+				one := self.constant(1, ty)
+				mut op := OpAdd
+				if p.Op == "--" {
+					op = OpSub
+				}
+				self.store(vr, self.emit(op, ty, cur, one))
+				return
+			}
+		}
+		self.expr(p.Expr, nil)
+	}
+
+	fn arithOp(tok: int): int {
+		match tok {
+		| token::ADD | token::ADD_ASSIGN:
+			return OpAdd
+		| token::SUB | token::SUB_ASSIGN:
+			return OpSub
+		| token::MUL | token::MUL_ASSIGN:
+			return OpMul
+		| token::QUO | token::QUO_ASSIGN:
+			return OpDiv
+		| token::REM | token::REM_ASSIGN:
+			return OpRem
+		| token::AND | token::AND_ASSIGN:
+			return OpAnd
+		| token::OR | token::OR_ASSIGN:
+			return OpOr
+		| token::XOR | token::XOR_ASSIGN:
+			return OpXor
+		| token::SHL | token::SHL_ASSIGN:
+			return OpShl
+		| token::SHR | token::SHR_ASSIGN:
+			return OpShr
+		}
+		return 0
+	}
+
+	fn assign(mut *self, mut a: &sema::Assign) {
+		self.setNoMem(a.Left.Model)
+		mut noMemL := self.noMem
+		self.setNoMem(a.Right.Model)
+		self.noMem = self.noMem || noMemL
+		mut v, _ := a.Left.Model.(&sema::Var)
+		compound := a.Op.ID != token::ASSIGN
+		if v != nil {
+			vr := self.varOf(v)
+			if vr >= 0 {
+				ty := intTypeOf(v.Type)
+				mut rhs := self.expr(a.Right.Model, a.Right.Type)
+				if rhs < 0 {
+					rhs = self.unknown(ty)
+				}
+				if compound {
+					op := lowerer.arithOp(a.Op.ID)
+					if op != 0 {
+						rhs = self.emit(op, ty, self.load(vr), rhs)
+					} else {
+						rhs = self.unknown(ty)
+					}
+				}
+				self.store(vr, rhs)
+				return
+			}
+			lv := self.lenVarOf(v)
+			if lv >= 0 {
+				_, mut rl := self.exprLen(a.Right.Model, a.Right.Type)
+				if compound {
+					if a.Op.ID == token::ADD_ASSIGN && rl >= 0 {
+						rl = self.emit(OpLenAdd, self.intType(), self.load(lv), rl)
+					} else {
+						rl = -1
+					}
+				}
+				self.storeVar(v, -1, rl)
+				return
+			}
+		}
+		// Any other location.
+		self.expr(a.Right.Model, a.Right.Type)
+		self.expr(a.Left.Model, nil)
+		if !isScalarType(a.Left.Type) {
+			self.clobber()
+		}
+	}
+
+	fn multiAssign(mut *self, mut a: &sema::MultiAssign) {
+		self.setNoMem(a.Right)
+		mut n := len(a.Decls)
+		if n == 0 {
+			n = len(a.Left)
+		}
+		mut vals := make([]int, n)
+		mut lens := make([]int, n)
+		for i in vals {
+			vals[i] = -1
+			lens[i] = -1
+		}
+		mut tuple, _ := a.Right.(&sema::TupleExpr)
+		if tuple != nil && len(tuple.Values) == n {
+			for (i, mut tv) in tuple.Values {
+				vals[i], lens[i] = self.exprLen(tv.Model, tv.Type)
+			}
+		} else {
+			self.expr(a.Right, nil)
+		}
+		if len(a.Decls) > 0 {
+			for (i, mut d) in a.Decls {
+				if d == nil {
+					continue
+				}
+				self.storeVar(d, vals[i], lens[i])
+			}
+			return
+		}
+		for (i, mut l) in a.Left {
+			if l == nil || l.Model == nil {
+				continue
+			}
+			mut v, _ := l.Model.(&sema::Var)
+			if v != nil && (self.varOf(v) >= 0 || self.lenVarOf(v) >= 0) {
+				self.storeVar(v, vals[i], lens[i])
+				continue
+			}
+			self.expr(l.Model, nil)
+			if !isScalarType(l.Type) {
+				self.clobber()
+			}
+		}
+	}
+
+	fn conditional(mut *self, mut c: &sema::Conditional) {
+		merge := self.newBlock()
+		for (_, mut e) in c.Elifs {
+			if e == nil {
+				continue
+			}
+			thenB := self.newBlock()
+			elseB := self.newBlock()
+			self.setNoMem(e.Expr)
+			self.cond(e.Expr, thenB, elseB)
+			self.cur = thenB
+			self.lowerScope(e.Scope)
+			self.jump(merge)
+			self.cur = elseB
+		}
+		if c.Default != nil {
+			self.lowerScope(c.Default.Scope)
+		}
+		self.jump(merge)
+		self.cur = merge
+	}
+
+	fn infIter(mut *self, mut it: &sema::InfIter) {
+		header := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn whileIter(mut *self, mut it: &sema::WhileIter) {
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		self.cur = header
+		if it.Expr != nil {
+			self.setNoMem(it.Expr)
+			self.cond(it.Expr, body, exit)
+		} else {
+			self.jump(body)
+		}
+		mut next := header
+		if it.Next != nil {
+			next = self.newBlock()
+		}
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = next
+		self.cur = body
+		self.lowerScope(it.Scope)
+		if it.Next != nil {
+			self.jump(next)
+			self.cur = next
+			self.stmt(it.Next)
+			self.flush()
+		}
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn rangeIter(mut *self, mut it: &sema::RangeIter) {
+		self.setNoMem(it.Expr.Model)
+		mut length := -1
+		mut t := it.Expr.Type
+		n := arrayLenOf(t)
+		if isLenTracked(t) {
+			_, length = self.exprLen(it.Expr.Model, t)
+		} else if n >= 0 {
+			self.expr(it.Expr.Model, t)
+			length = self.constant(i64(n), self.intType())
+		} else {
+			self.expr(it.Expr.Model, t)
+		}
+		// The facts of accesses in the range expression hold only for its single
+		// evaluation: emit them before the loop header, not inside the loop.
+		self.flush()
+		header := self.newBlock()
+		body := self.newBlock()
+		exit := self.newBlock()
+		self.jump(header)
+		// The loop may stop before every iteration; the body is entered
+		// with a new index each time.
+		self.f.CFG.AddEdge(header, body)
+		self.f.CFG.AddEdge(header, exit)
+		p := uintptr(it)
+		self.brk[p] = exit
+		self.cont[p] = header
+		self.cur = body
+		if it.KeyA != nil {
+			vr := self.varOf(it.KeyA)
+			if vr >= 0 {
+				if length >= 0 {
+					self.store(vr, self.emit(OpRangeIdx, self.intType(), length))
+				} else {
+					self.store(vr, self.unknown(intTypeOf(it.KeyA.Type)))
+				}
+			} else {
+				self.storeUnknown(it.KeyA)
+			}
+		}
+		if it.KeyB != nil {
+			self.storeUnknown(it.KeyB)
+		}
+		self.lowerScope(it.Scope)
+		self.jump(header)
+		self.cur = exit
+	}
+
+	fn matchStmt(mut *self, mut m: &sema::Match) {
+		exit := self.newBlock()
+		self.brk[uintptr(m)] = exit
+		self.setNoMem(m.Expr.Model)
+		// Case bodies.
+		mut bodies := make([]int, len(m.Cases))
+		for i in bodies {
+			bodies[i] = self.newBlock()
+			self.cases[uintptr(m.Cases[i])] = bodies[i]
+		}
+		mut defBody := exit
+		if m.Default != nil {
+			defBody = self.newBlock()
+			self.cases[uintptr(m.Default)] = defBody
+		}
+		isBool := m.Expr.Constant != nil && m.Expr.Constant.IsBool()
+		typeMatch := m.Flags&sema::F_TYPE != 0
+		ty := intTypeOf(m.Expr.Type)
+		mut mv := -1
+		if !isBool && !typeMatch {
+			mv = self.expr(m.Expr.Model, m.Expr.Type)
+		}
+		for (i, mut c) in m.Cases {
+			for (_, mut e) in c.Exprs {
+				next := self.newBlock()
+				self.setNoMem(e.Model)
+				if isBool {
+					self.cond(e.Model, bodies[i], next)
+				} else if !typeMatch && ty.Ok && mv >= 0 {
+					ev := self.expr(e.Model, e.Type)
+					self.branchCompare(token::EQL, mv, ev, bodies[i], next)
+				} else {
+					if !typeMatch {
+						self.expr(e.Model, e.Type)
+					}
+					self.opaqueBranch(bodies[i], next)
+				}
+				self.cur = next
+			}
+		}
+		self.jump(defBody)
+		for (i, mut c) in m.Cases {
+			self.cur = bodies[i]
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if m.Default != nil {
+			self.cur = defBody
+			self.lowerScope(m.Default.Scope)
+			self.jump(exit)
+		}
+		self.cur = exit
+	}
+
+	fn selectStmt(mut *self, mut s: &sema::Select) {
+		exit := self.newBlock()
+		self.brk[uintptr(s)] = exit
+		self.clobber()
+		mut disp := self.cur
+		self.ensure()
+		disp = self.cur
+		self.cur = -1
+		for (_, mut c) in s.Cases {
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			if c.Stmt != nil {
+				self.stmt(c.Stmt)
+				self.flush()
+			}
+			self.clobber()
+			self.lowerScope(c.Scope)
+			self.jump(exit)
+		}
+		if s.Default != nil {
+			b := self.newBlock()
+			self.f.CFG.AddEdge(disp, b)
+			self.cur = b
+			self.lowerScope(s.Default.Scope)
+			self.jump(exit)
+		}
+		if len(s.Cases) == 0 && s.Default == nil {
+			self.f.CFG.AddEdge(disp, exit)
+		}
+		self.cur = exit
+	}
+
+	// ---- conditions ----
+	fn opaqueBranch(mut *self, t: int, f: int) {
+		self.flush()
+		self.ensure()
+		self.f.CFG.AddEdge(self.cur, t)
+		self.f.CFG.AddEdge(self.cur, f)
+		self.cur = -1
+	}
+
+	fn relOf(tok: int): i64 {
+		match tok {
+		| token::EQL:
+			return RelEQ
+		| token::NEQ:
+			return RelNE
+		| token::LSS:
+			return RelLT
+		| token::LEQ:
+			return RelLE
+		| token::GTR:
+			return RelGT
+		| token::GEQ:
+			return RelGE
+		}
+		return 0
+	}
+
+	// Lowers the boolean expression as control flow. Control continues in the block t when
+	// the expression is true, otherwise in the block f.
+	// Logical operators are lowered with their short-circuit evaluation order, so the
+	// right operand only sees the facts which hold when the left operand allowed to evaluate it.
+	fn cond(mut *self, mut m: sema::Expr, t: int, f: int) {
+		match type m {
+		| &sema::BinaryExpr:
+			mut b := m.(&sema::BinaryExpr)
+			tok := b.Op.ID
+			if tok == token::LAND {
+				mid := self.newBlock()
+				self.cond(b.Left.Model, mid, f)
+				self.cur = mid
+				self.cond(b.Right.Model, t, f)
+				return
+			}
+			if tok == token::LOR {
+				mid := self.newBlock()
+				self.cond(b.Left.Model, t, mid)
+				self.cur = mid
+				self.cond(b.Right.Model, t, f)
+				return
+			}
+			rel := lowerer.relOf(tok)
+			if rel != 0 {
+				lt := intTypeOf(b.Left.Type)
+				rt := intTypeOf(b.Right.Type)
+				if lt.Ok && rt.Ok {
+					lv := self.expr(b.Left.Model, b.Left.Type)
+					rv := self.expr(b.Right.Model, b.Right.Type)
+					self.branchCompare(tok, lv, rv, t, f)
+					return
+				}
+			}
+		| &sema::UnaryExpr:
+			mut u := m.(&sema::UnaryExpr)
+			if u.Op != nil && u.Op.ID == token::NOT {
+				self.cond(u.Expr.Model, f, t)
+				return
+			}
+		| &constant::Const:
+			mut c := m.(&constant::Const)
+			if c.IsBool() {
+				if c.ReadBool() {
+					self.jump(t)
+				} else {
+					self.jump(f)
+				}
+				return
+			}
+		| &sema::FuncCallExpr:
+			mut fc := m.(&sema::FuncCallExpr)
+			if len(fc.Args) == 1 && fc.Func != nil &&
+				(fc.Func == meta::Program.Intrinsic.Likely || fc.Func == meta::Program.Intrinsic.Unlikely) {
+				self.cond(fc.Args[0], t, f)
+				return
+			}
+		|:
+		}
+		self.expr(m, nil)
+		self.opaqueBranch(t, f)
+	}
+
+	// Describes a value of the pre-SSA form which can be refined by a branch.
+	fn describe(*self, val: int): operand {
+		v := self.f.Values[val]
+		match v.Op {
+		| ssa::OpLoadVar:
+			return operand{ok: true, vr: v.Var, guard: -1}
+		| OpConv:
+			inner := self.f.Values[v.Args[0]]
+			if inner.Op == ssa::OpLoadVar {
+				return operand{ok: true, vr: inner.Var, guard: val}
+			}
+		| OpAdd | OpSub:
+			a := self.f.Values[v.Args[0]]
+			b := self.f.Values[v.Args[1]]
+			if a.Op == ssa::OpLoadVar && b.Op == ssa::OpConst {
+				mut c := b.Aux
+				if v.Op == OpSub {
+					c = -c
+				}
+				return operand{ok: true, vr: a.Var, off: c, guard: val}
+			}
+			if v.Op == OpAdd && b.Op == ssa::OpLoadVar && a.Op == ssa::OpConst {
+				return operand{ok: true, vr: b.Var, off: a.Aux, guard: val}
+			}
+		}
+		return operand{guard: -1}
+	}
+
+	fn emitPi(mut *self, block: int, d: operand, rel: i64, other: int, otherOff: i64) {
+		if !d.ok {
+			return
+		}
+		// d: x + d.off REL other + otherOff   =>   x REL other + (otherOff - d.off).
+		id := self.f.EmitPiVar(block, d.vr, rel, other)
+		mut v := self.f.Values[id]
+		v.Aux2 = otherOff - d.off
+		if d.guard >= 0 {
+			v.Args = append(v.Args, d.guard)
+		}
+	}
+
+	// Lowers the comparison of two integer values with refinement of the compared variables
+	// on each branch edge. Every edge has a block of its own, which has the branch block
+	// as the only predecessor, so the refinements can not leak to other paths.
+	fn branchCompare(mut *self, tok: int, lv: int, rv: int, t: int, f: int) {
+		self.flush()
+		self.ensure()
+		rel := lowerer.relOf(tok)
+		dl := self.describe(lv)
+		dr := self.describe(rv)
+		et := self.newBlock()
+		ef := self.newBlock()
+		self.f.CFG.AddEdge(self.cur, et)
+		self.f.CFG.AddEdge(self.cur, ef)
+		self.emitPi(et, dl, rel, rv, 0)
+		self.emitPi(et, dr, swapRel(rel), lv, 0)
+		nrel := negateRel(rel)
+		self.emitPi(ef, dl, nrel, rv, 0)
+		self.emitPi(ef, dr, swapRel(nrel), lv, 0)
+		self.f.CFG.AddEdge(et, t)
+		self.f.CFG.AddEdge(ef, f)
+		self.cur = -1
+	}
+
+	// Emits the refinements which hold after the successful index operations.
+	// It is called at the points where all the operations of the pending sites
+	// are known to be completed: the end of statements and before the branch of a condition.
+	fn flush(mut *self) {
+		if len(self.pend) == 0 {
+			return
+		}
+		pend := self.pend
+		self.pend = nil
+		if self.cur < 0 {
+			return
+		}
+		for _, g in pend {
+			if g.idxVar >= 0 {
+				// idx = x + off >= 0 and idx < length.
+				z := self.zeroVal()
+				pi := self.f.EmitPiVar(self.cur, g.idxVar, RelGE, z)
+				mut pv := self.f.Values[pi]
+				pv.Aux2 = -g.idxOff
+				if g.idxGrd >= 0 {
+					pv.Args = append(pv.Args, g.idxGrd)
+				}
+				mut lenOrN := g.lenVal
+				if lenOrN < 0 {
+					lenOrN = self.constant(g.arrayN, self.intType())
+				}
+				pi2 := self.f.EmitPiVar(self.cur, g.idxVar, RelLT, lenOrN)
+				mut pv2 := self.f.Values[pi2]
+				pv2.Aux2 = -g.idxOff
+				if g.idxGrd >= 0 {
+					pv2.Args = append(pv2.Args, g.idxGrd)
+				}
+			}
+			if g.lenVar >= 0 {
+				self.f.EmitPiVar(self.cur, g.lenVar, RelGT, g.idxVal)
+			}
+		}
+	}
+
+	// Forgets the pending refinements of the variable, which was redefined.
+	fn dropPend(mut *self, vr: int) {
+		mut i := 0
+		mut j := 0
+		for i < len(self.pend); i++ {
+			g := self.pend[i]
+			if g.idxVar == vr || g.lenVar == vr {
+				continue
+			}
+			self.pend[j] = g
+			j++
+		}
+		self.pend = self.pend[:j]
+	}
+}

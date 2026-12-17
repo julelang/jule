@@ -2,15 +2,29 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
-use "julec/env"
 use "julec/obj"
+use "julec/opt/bce"
 use "julec/opt/deadcode"
+use "julec/opt/dyn"
+use "julec/opt/nce"
 use "std/jule/ast"
 use "std/jule/directive"
 use "std/jule/sema"
 
 let mut exprEnabled = false
 let mut scopeEnabled = false
+
+// Bounds check analysis results of the functions which are optimized, nil if
+// the optimization is disabled.
+let mut boundsAnalyzer: &bce::Analyzer = nil
+
+// Nil check analysis results of the functions which are optimized, nil if
+// the optimization is disabled.
+let mut nilAnalyzer: &nce::Analyzer = nil
+
+// Dynamic type assertion analysis results of the functions which are optimized, nil if
+// the optimization is disabled.
+let mut dynAnalyzer: &dyn::Analyzer = nil
 
 // Target-independent optimizer for IR.
 // Use this optimizer for all optimizations with single instance.
@@ -46,6 +60,19 @@ impl Optimizer {
 			return
 		}
 		for (_, mut ins) in func.Instances {
+			// Bounds checks are decided on the function as a whole, before the other
+			// optimizations rewrite its statements.
+			if boundsAnalyzer != nil {
+				boundsAnalyzer.Analyze(ins)
+			}
+			// The same holds for the nil checks.
+			if nilAnalyzer != nil {
+				nilAnalyzer.Analyze(ins)
+			}
+			// And the dynamic type assertions.
+			if dynAnalyzer != nil {
+				dynAnalyzer.Analyze(ins)
+			}
 			mut so := scopeOptimizer.new(ins, ins.Scope)
 			so.optimize()
 		}
@@ -102,6 +129,20 @@ impl Optimizer {
 	fn Optimize(mut *self) {
 		detectEnabled()
 
+		boundsAnalyzer = nil
+		if Access {
+			boundsAnalyzer = bce::Analyzer.New()
+		}
+		nilAnalyzer = nil
+		if Access && Ptr {
+			nilAnalyzer = nce::Analyzer.New()
+		}
+
+		dynAnalyzer = nil
+		if Dynamic {
+			dynAnalyzer = dyn::Analyzer.New()
+		}
+
 		// See compiler reference (2)
 		if Deadcode {
 			deadcode::EliminateDefines(self.ir)
@@ -123,9 +164,12 @@ impl Optimizer {
 	}
 }
 
+// Detects which optimizer passes have work to do for the enabled flags.
+//
+// The flags Math, Cond, Array, Assign and Append are accepted for compatibility,
+// but no pass uses them: the transformations that they used to enable were removed
+// because they could change the observable behavior of the program. See DESIGN.md.
 fn detectEnabled() {
-	exprEnabled = ZCopy || ZAppend || StdStrings || Ptr || Math || Access ||
-		Cond || Array || String || Dynamic || Len
-	scopeEnabled = Cond || Append || Copy || String || Slice || Assign || Fallible ||
-		Iter || Dynamic
+	exprEnabled = ZCopy || ZAppend || StdStrings || Ptr || Access || String || Len || Dynamic
+	scopeEnabled = String || Slice || Fallible || Iter
 }

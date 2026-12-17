@@ -1,0 +1,141 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+/// Dynamic type assertion elimination.
+///
+/// The package decides which type assertions (x.(T), the form which panics) of a function must
+/// succeed on every execution, using the same SSA infrastructure as the bounds and nil check
+/// eliminations:
+///
+///  1. The function body (sema HIR) is lowered into a control flow graph of pre-SSA values where the
+///     local variables of interface type which nobody can reach but by their name are variables
+///     (lower.jule). Everything which is not understood is conservatively an unknown value.
+///  2. The julec/opt/ssa package builds SSA form with phis.
+///  3. A worklist solver computes the dynamic type fact of every value (solve.jule, domain.jule).
+///
+/// An assertion is reported as safe only if its operand holds, on every execution, a value which was
+/// converted to the interface from exactly the type of the assertion. A function which can not be
+/// analyzed completely is left alone. See DESIGN.md.
+
+use "julec/obj"
+use "julec/opt/ssa"
+use "std/jule/sema"
+
+// Dynamic type assertion analyzer. One analyzer can analyze many functions, the results are kept.
+//
+// The verdict is per assertion expression (its identity), and the check is removed only if every
+// site which was lowered for the expression has been proven: one site which is kept, even from
+// another analysis of the same expression, keeps the check.
+struct Analyzer {
+	safe: map[uintptr]bool
+	kept: map[uintptr]bool
+
+	// Counters, for tests and debugging.
+	Sites:   int
+	Removed: int
+}
+
+impl Analyzer {
+	// Returns new analyzer.
+	fn New(): &Analyzer {
+		return &Analyzer{
+			safe: make(map[uintptr]bool),
+			kept: make(map[uintptr]bool),
+		}
+	}
+
+	// Reports whether the assertion was proven to always succeed.
+	fn IsSafe(*self, e: &sema::TypeAssertionExpr): bool {
+		k := uintptr(e)
+		return self.safe[k] && !self.kept[k]
+	}
+
+	// Keeps the checks of all the sites: the analysis of the function did not complete.
+	fn keepAll(mut *self, sites: []Site) {
+		for _, st in sites {
+			self.kept[uintptr(st.Expr)] = true
+		}
+	}
+
+	// Analyzes the function and the anonymous functions in it.
+	fn Analyze(mut *self, mut f: &sema::FuncIns) {
+		if f == nil || f.Scope == nil {
+			return
+		}
+		self.scope(f.Scope, nil)
+	}
+
+	fn scope(mut *self, mut body: &sema::Scope, captured: []&sema::Var) {
+		mut sc := scanner.new()
+		for _, v in captured {
+			sc.escaped[uintptr(v)] = true
+		}
+		sc.scope(body)
+		mut l := lowerer.new(sc)
+		l.lowerScope(body)
+		for (_, mut a) in sc.anons {
+			if a.Func != nil && a.Func.Scope != nil {
+				self.scope(a.Func.Scope, a.Captured)
+			}
+		}
+		if l.bail || len(l.sites) == 0 {
+			self.keepAll(l.sites)
+			return
+		}
+		ssa::Construct(l.f)
+		if !wellFormed(l.f) {
+			self.keepAll(l.sites)
+			return
+		}
+		mut s := solver.new(l.f)
+		if !s.solve() {
+			self.keepAll(l.sites)
+			return
+		}
+		for (_, mut st) in l.sites {
+			site := l.f.Values[st.Val]
+			self.Sites++
+			if site.Dead || !l.siteSafe(s, site, st.Expr) {
+				self.kept[uintptr(st.Expr)] = true
+				continue
+			}
+			self.safe[uintptr(st.Expr)] = true
+			self.Removed++
+		}
+	}
+}
+
+// Reports whether the operands of every value are in place, so the analysis can not
+// walk off its tables. A lowering gap would otherwise crash the compiler; an
+// ill-formed function is simply not optimized.
+fn wellFormed(f: &ssa::Func): bool {
+	n := len(f.Values)
+	for _, bl in f.CFG.Blocks {
+		for _, id in bl.Values {
+			v := f.Values[id]
+			if v.Dead {
+				continue
+			}
+			match v.Op {
+			| ssa::OpPhi:
+				for _, a in v.Args {
+					if a >= n {
+						return false
+					}
+				}
+			| OpSite | ssa::OpCopy:
+				if len(v.Args) != 1 || v.Args[0] < 0 || v.Args[0] >= n {
+					return false
+				}
+			|:
+				for _, a in v.Args {
+					if a < 0 || a >= n {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}

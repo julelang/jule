@@ -255,10 +255,16 @@ impl ExprInspector {
 		// Check for optimized expressions.
 		mut &m2 := unsafe { &*(*cst::Expr)(m) }
 		match type *m2 {
-		| &cst::UnsafeBinaryExpr:
-			mut b := (*m2).(&cst::UnsafeBinaryExpr)
-			self.inspect(&b.Node.Left.Model)
-			self.inspect(&b.Node.Right.Model)
+		| &cst::UnsafeDerefExpr:
+			// The operand of the dereference can contain dereferences too: (*p.next).val is
+			// *(*p).next, and the check of p is decided separately from the check of p.next.
+			mut d := (*m2).(&cst::UnsafeDerefExpr)
+			self.inspect(&d.Base.Expr.Model)
+		| &cst::UnsafeTypeAssertionExpr:
+			// The operand of the unchecked assertion is evaluated as before and can contain
+			// expressions of its own.
+			mut a := (*m2).(&cst::UnsafeTypeAssertionExpr)
+			self.inspect(&a.Base.Expr.Model)
 		|:
 			// no-op
 		}

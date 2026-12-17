@@ -1,0 +1,524 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/opt/ssa"
+use "std/conv"
+
+// Limit of the steps of one proof.
+const proofSteps = 2000
+
+// Limit of the recursion depth of one proof.
+const proofDepth = 120
+
+// Bounds of the constants in the difference constraints. Larger ones are not used,
+// so the arithmetic of the proofs can never overflow.
+const edgeLimit: i64 = 1 << 50
+
+// Difference constraint: "from <= To + W", where "from" is the value that owns the edge.
+struct edge {
+	To: int
+	W:  i64
+}
+
+// The proofs are in the style of ABCD (array bounds checks on demand): the question "is a <= b + c?"
+// is answered over the inequality graph of the definitions. Only the constraints which hold
+// for every execution of the program are in the graph, so a value never gets a constraint
+// from a use of itself: the edges always go from a value to the operands of its definition,
+// or to the value it was compared with by its refinement.
+//
+//   - a phi satisfies the bound if all of its operands do,
+//   - a cycle through a phi which does not make the requirement harder (the sum of the
+//     weights around it is not negative) is accepted, as the loop cannot make the value
+//     grow beyond the bound by itself,
+//   - a cycle which makes the requirement harder is rejected.
+impl solver {
+	fn addEdge(mut *self, from: int, to: int, w: i64) {
+		if w > edgeLimit || w < -edgeLimit {
+			return
+		}
+		self.edges[from] = append(self.edges[from], edge{To: to, W: w})
+	}
+
+	// Builds the inequality graph and the value equivalences. It must be called after solve.
+	fn buildGraph(mut *self) {
+		n := len(self.f.Values)
+		self.edges = make([][]edge, n)
+		self.roots = make([]int, n)
+		for i in self.roots {
+			self.roots[i] = i
+		}
+		mut memKeys := make(map[string]int)
+		for _, id in self.order {
+			v := self.f.Values[id]
+			match v.Op {
+			| ssa::OpCopy | OpNonNeg:
+				self.addEdge(id, v.Args[0], 0)
+				self.roots[id] = v.Args[0]
+			| ssa::OpPi:
+				x := v.Args[0]
+				self.roots[id] = x
+				// The edges of the relation come before the edge to the refined number: a proof of a relation
+				// is short, the walk through the history of the number can use the whole budget.
+				if len(v.Args) > 2 && v.Args[2] >= 0 && self.wrap[v.Args[2]] {
+					// The compared arithmetic wrapped: the relation holds for the wrapped value only, except
+					// for the unsigned comparison idiom (see unsignedIdiom).
+					if !self.unsignedIdiom(v) {
+						self.addEdge(id, x, 0)
+						continue
+					}
+				}
+				o := v.Args[1]
+				match v.Aux {
+				| RelLT:
+					self.addEdge(id, o, v.Aux2-1)
+				| RelLE | RelEQ:
+					self.addEdge(id, o, v.Aux2)
+				|:
+				}
+				self.strictEdge(id, v)
+				self.addEdge(id, x, 0)
+			| OpConv:
+				if !self.wrap[id] {
+					self.addEdge(id, v.Args[0], 0)
+					self.roots[id] = v.Args[0]
+				}
+			| OpMemLen:
+				key := conv::Itoa(v.Args[0]) + "/" + conv::FormatInt(v.Aux, 10)
+				mut r, ok := memKeys[key]
+				if ok {
+					self.roots[id] = r
+				} else {
+					memKeys[key] = id
+				}
+			| OpAdd:
+				if !self.wrap[id] {
+					a := self.rng[v.Args[0]]
+					b := self.rng[v.Args[1]]
+					if b.HasHi() {
+						self.addEdge(id, v.Args[0], b.Hi)
+					}
+					if a.HasHi() {
+						self.addEdge(id, v.Args[1], a.Hi)
+					}
+				}
+			| OpSub:
+				if !self.wrap[id] {
+					b := self.rng[v.Args[1]]
+					if b.HasLo() {
+						self.addEdge(id, v.Args[0], -b.Lo)
+					}
+				}
+			| OpSubChecked:
+				self.addEdge(id, v.Args[0], 0)
+			| OpRangeIdx:
+				self.addEdge(id, v.Args[0], -1)
+			| OpRem:
+				b := self.rng[v.Args[1]]
+				a := self.rng[v.Args[0]]
+				if b.Lo >= 1 {
+					self.addEdge(id, v.Args[1], -1)
+				}
+				if a.Lo >= 0 {
+					self.addEdge(id, v.Args[0], 0)
+				}
+			| OpAnd:
+				a := self.rng[v.Args[0]]
+				b := self.rng[v.Args[1]]
+				if b.Lo >= 0 {
+					self.addEdge(id, v.Args[1], 0)
+				}
+				if a.Lo >= 0 {
+					self.addEdge(id, v.Args[0], 0)
+				}
+			| OpShr | OpDiv:
+				a := self.rng[v.Args[0]]
+				b := self.rng[v.Args[1]]
+				if a.Lo >= 0 && b.Lo >= 1 {
+					self.addEdge(id, v.Args[0], 0)
+				}
+			|:
+			}
+		}
+		// A phi whose operands (other than the phi itself, through its refinements) are
+		// all the same value is that value. This is how the refinement nodes inserted at
+		// the branches stay invisible to the equality of lengths.
+		mut changed := true
+		mut rounds := 0
+		for changed && rounds < 8; rounds++ {
+			changed = false
+			for _, id in self.order {
+				v := self.f.Values[id]
+				if v.Op != ssa::OpPhi || self.roots[id] != id {
+					continue
+				}
+				me := self.chase(id)
+				mut cand := -1
+				mut ok := true
+				for _, a in v.Args {
+					if a < 0 {
+						continue
+					}
+					r := self.chase(a)
+					if r == me {
+						continue
+					}
+					if cand == -1 {
+						cand = r
+					} else if cand != r {
+						ok = false
+						break
+					}
+				}
+				if ok && cand != -1 {
+					self.roots[id] = cand
+					changed = true
+				}
+			}
+		}
+		// Flatten the equivalence chains.
+		for i in self.roots {
+			mut r := i
+			for self.roots[r] != r {
+				r = self.roots[r]
+			}
+			self.roots[i] = r
+		}
+		// The refinements of every number, for the facts which hold at a site (see sibling).
+		self.kids = make([][]int, n)
+		for _, id in self.order {
+			if self.f.Values[id].Op == ssa::OpPi {
+				r := self.roots[id]
+				self.kids[r] = append(self.kids[r], id)
+			}
+		}
+	}
+
+	// The relation of a refinement "x != o + k" and "x <= o + k" (in either order, on the same chain of refinements of x)
+	// is "x <= o + k - 1": the integers have no value between. The refinements of the chain dominate this one, so the
+	// instances are the same (they are copies of one value).
+	fn strictEdge(mut *self, id: int, v: &ssa::Value) {
+		if v.Aux != RelNE && v.Aux != RelLE {
+			return
+		}
+		mut want := RelLE
+		if v.Aux == RelLE {
+			want = RelNE
+		}
+		oc := self.chase(v.Args[1])
+		mut y := v.Args[0]
+		mut steps := 0
+		for steps < 32; steps++ {
+			yv := self.f.Values[y]
+			if yv.Op != ssa::OpPi && yv.Op != ssa::OpCopy {
+				break
+			}
+			if yv.Op == ssa::OpPi && yv.Aux == want && yv.Aux2 == v.Aux2 && self.chase(yv.Args[1]) == oc {
+				// A refinement by a wrapped comparison says nothing, and neither does it here.
+				if len(yv.Args) <= 2 || yv.Args[2] < 0 || !self.wrap[yv.Args[2]] {
+					if len(v.Args) <= 2 || v.Args[2] < 0 || !self.wrap[v.Args[2]] {
+						self.addEdge(id, v.Args[1], v.Aux2-1)
+						return
+					}
+				}
+			}
+			y = yv.Args[0]
+		}
+	}
+
+	// The unsigned comparison idiom "uint(x) < n" (also <=, ==) with a signed x and a bound n which is below the
+	// signed maximum of the width: the conversion wrapped for negative x, but then the comparison is false. When it is true,
+	// x is the same number as uint(x), so 0 <= x and x REL n.
+	fn unsignedIdiom(*self, v: &ssa::Value): bool {
+		if len(v.Args) < 3 || v.Args[2] < 0 {
+			return false
+		}
+		if v.Aux != RelLT && v.Aux != RelLE && v.Aux != RelEQ {
+			return false
+		}
+		g := self.f.Values[v.Args[2]]
+		if g.Op != OpConv || g.Signed || g.Bits < 8 || g.Bits > 64 {
+			return false
+		}
+		src := self.f.Values[g.Args[0]]
+		if !src.Signed || src.Bits != g.Bits || g.Args[0] != v.Args[0] {
+			return false
+		}
+		ov := self.f.Values[v.Args[1]]
+		if ov.Signed || ov.Bits != g.Bits {
+			return false
+		}
+		o := self.rng[v.Args[1]]
+		if o.Bot || !o.HasHi() || !o.HasLo() || o.Lo < 0 {
+			return false
+		}
+		// The bound with the offset must stay below the signed maximum.
+		mut maxS := PosInf
+		if g.Bits < 64 {
+			maxS = (i64(1) << u64(g.Bits-1)) - 1
+		}
+		return v.Aux2 <= 0 && v.Aux2 > -(1<<40) && o.Hi <= maxS
+	}
+
+	// Follows the equivalence links to the representative value.
+	fn chase(*self, v: int): int {
+		mut r := v
+		for self.roots[r] != r {
+			r = self.roots[r]
+		}
+		return r
+	}
+
+	// Reports whether v <= t + c is provable at the site (siteBlock, siteID). The target t may be -1, the constant 0.
+	fn leq(mut *self, v: int, mut t: int, mut c: i64): bool {
+		self.steps = 0
+		self.cycPhis = self.cycPhis[:0]
+		self.leafHit = false
+		// The target "a - k" or "a + k" (exact, no wrap) is a plus a constant: v <= (a - k) + c is v <= a + (c - k).
+		// The target is the value of the site itself, so its operands are the same instances.
+		mut n := 0
+		for t >= 0 && n < 4; n++ {
+			tv := self.f.Values[t]
+			if (tv.Op != OpSub && tv.Op != OpAdd) || self.wrap[t] {
+				break
+			}
+			mut a := tv.Args[0]
+			mut k := self.f.Values[tv.Args[1]]
+			if k.Op != ssa::OpConst {
+				if tv.Op != OpAdd || self.f.Values[tv.Args[0]].Op != ssa::OpConst {
+					break
+				}
+				a = tv.Args[1]
+				k = self.f.Values[tv.Args[0]]
+			}
+			if k.Aux > edgeLimit || k.Aux < -edgeLimit {
+				break
+			}
+			if tv.Op == OpSub {
+				c -= k.Aux
+			} else {
+				c += k.Aux
+			}
+			t = a
+		}
+		return self.prove(v, t, c, 0, false)
+	}
+
+	// Reports whether the refinement p of the same number as v holds at the site: its block dominates the block of the
+	// site, or it is earlier in the block of the site.
+	fn availableAtSite(*self, p: int): bool {
+		pv := self.f.Values[p]
+		if pv.Dead {
+			return false
+		}
+		if pv.Block == self.siteBlock {
+			return p < self.siteID
+		}
+		return self.f.Dom.StrictlyDominates(pv.Block, self.siteBlock)
+	}
+
+	// After the walk crossed phis, v is a value of an earlier iteration of those loops, and the root of t is the same
+	// number as v only if it is not computed again by them: its block must strictly dominate each crossed phi block.
+	// Without a crossing, the operand dominates the user and the two values are the same instance.
+	fn sameInstance(mut *self, t: int): bool {
+		if len(self.crossed) == 0 && len(self.cycPhis) == 0 {
+			return true
+		}
+		rb := self.f.Values[self.roots[t]].Block
+		for _, pb in self.crossed {
+			if !self.f.Dom.StrictlyDominates(rb, pb) {
+				return false
+			}
+		}
+		// The accepted cycles apply the proof of their value again to an earlier iteration of their loops: the walk
+		// crosses their phis once more (a value of the loops of an earlier iteration is another instance).
+		for _, pb in self.cycPhis {
+			if !self.f.Dom.StrictlyDominates(rb, pb) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Reports whether the phis of a cycle which is about to be accepted can be crossed again by the equalities of the
+	// roots which the query has already accepted (their root is the root of t).
+	fn cycleKeepsRoots(*self, t: int, phis: []int): bool {
+		if !self.leafHit || t < 0 {
+			return true
+		}
+		rb := self.f.Values[self.roots[t]].Block
+		for _, pb in phis {
+			if !self.f.Dom.StrictlyDominates(rb, pb) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// ph tells that the walk went through a phi: then v is the value of an earlier iteration, the refinements of the
+	// current one tell nothing about it.
+	fn prove(mut *self, v: int, t: int, c: i64, depth: int, ph: bool): bool {
+		self.steps++
+		if self.steps > proofSteps || depth > proofDepth {
+			return false
+		}
+		if t >= 0 && self.roots[v] == self.roots[t] && c >= 0 && self.sameInstance(t) {
+			self.leafHit = true
+			return true
+		}
+		hv := self.rng[v]
+		mut lt := Range{Lo: 0, Hi: 0}
+		if t >= 0 {
+			lt = self.rng[t]
+		}
+		if hv.HasHi() && lt.HasLo() {
+			s, w := addBound(lt.Lo, c, false)
+			if !w && s != NegInf && hv.Hi <= s {
+				return true
+			}
+		}
+		if self.active[v] {
+			// A cycle through a phi (a loop): harmless when the requirement did not become harder.
+			// A cycle without a phi can only be made by the site facts (the same number and its refinement refer to
+			// each other), and a cycle which contains a site fact would repeat it for the earlier iteration,
+			// where the site was perhaps not reached: both prove nothing.
+			//
+			// The accepted cycle says that the proof of v holds for the earlier iteration too, so the proof is applied
+			// again with the phis of the cycle crossed once more (and so are the proofs of the values above v which
+			// the cycle leads through: the walk may lead back to them from inside the proof of v). The equalities of
+			// the roots (the proof of the query has one root, see sameInstance) must hold with those phis too: when
+			// the query has accepted one, they must be dominated by the root; the equalities accepted later are
+			// checked with the phis of every accepted cycle (cycPhis). A cycle accepted in a branch which fails
+			// later only makes the checks stricter.
+			if c >= self.activeC[v] && self.phiDepth > self.activePhi[v] && self.sibDepth == self.activeSib[v] &&
+				self.cycleKeepsRoots(t, self.crossed[self.activeCr[v]:]) {
+				for _, pb in self.crossed[self.activeCr[v]:] {
+					self.cycPhis = append(self.cycPhis, pb)
+				}
+				return true
+			}
+			return false
+		}
+		self.active[v] = true
+		self.activeC[v] = c
+		self.activePhi[v] = self.phiDepth
+		self.activeSib[v] = self.sibDepth
+		self.activeCr[v] = len(self.crossed)
+		mut res := false
+		val := self.f.Values[v]
+		if val.Op == ssa::OpPhi {
+			res = true
+			for _, a in val.Args {
+				if a < 0 {
+					continue
+				}
+				self.phiDepth++
+				self.crossed = append(self.crossed, val.Block)
+				ok := self.prove(a, t, c, depth+1, true)
+				self.crossed = self.crossed[:len(self.crossed)-1]
+				self.phiDepth--
+				if !ok {
+					res = false
+					break
+				}
+			}
+		} else {
+			for _, e in self.edges[v] {
+				if self.prove(e.To, t, c-e.W, depth+1, ph) {
+					res = true
+					break
+				}
+			}
+			if !res && !ph {
+				// The same number with the facts of the refinements which hold at the site.
+				for _, p in self.kids[self.roots[v]] {
+					if p == v || !self.availableAtSite(p) {
+						continue
+					}
+					self.sibDepth++
+					ok := self.prove(p, t, c, depth+1, ph)
+					self.sibDepth--
+					if ok {
+						res = true
+						break
+					}
+				}
+			}
+		}
+		self.active[v] = false
+		return res
+	}
+
+	// Reports whether the indexing operation can never fail.
+	// idx and ln are the operands of the site value; for arrays, n is the static length.
+	fn siteSafe(mut *self, site: &ssa::Value): bool {
+		idx := site.Args[0]
+		ln := site.Args[1]
+		n := site.Aux
+		self.siteBlock = site.Block
+		self.siteID = site.ID
+		ir := self.rng[idx]
+		if ir.Bot {
+			return false
+		}
+		if ir.Lo < 0 && self.siteLo(idx, 2) < 0 && !self.nonNegative(idx) {
+			return false
+		}
+		if n >= 0 {
+			return (ir.HasHi() && ir.Hi <= n-1) || self.leq(idx, -1, n-1)
+		}
+		if ln < 0 {
+			return false
+		}
+		return self.leq(idx, ln, -1)
+	}
+
+	// The lower bound of v at the site: its own interval, the intervals of its refinements which hold at the site (they are
+	// the same number), and the relations "v >= o + k" of those refinements, with the lower bound of o at the site
+	// (a refinement made before o was refined knows only the old interval of o). NegInf: unknown.
+	fn siteLo(*self, v: int, depth: int): i64 {
+		mut lo := NegInf
+		if self.rng[v].HasLo() {
+			lo = self.rng[v].Lo
+		}
+		for _, p in self.kids[self.roots[v]] {
+			if !self.availableAtSite(p) {
+				continue
+			}
+			if self.rng[p].HasLo() && self.rng[p].Lo > lo {
+				lo = self.rng[p].Lo
+			}
+			pv := self.f.Values[p]
+			if depth <= 0 || (pv.Aux != RelGE && pv.Aux != RelGT && pv.Aux != RelEQ) {
+				continue
+			}
+			if len(pv.Args) > 2 && pv.Args[2] >= 0 && self.wrap[pv.Args[2]] {
+				continue
+			}
+			olo := self.siteLo(pv.Args[1], depth-1)
+			if olo == NegInf {
+				continue
+			}
+			mut k := pv.Aux2
+			if pv.Aux == RelGT {
+				k++
+			}
+			b, w := addBound(olo, k, false)
+			if !w && b != NegInf && b > lo {
+				lo = b
+			}
+		}
+		return lo
+	}
+
+	// Reports whether 0 <= v is provable although the interval of v has negative numbers: v = a - b, which did not wrap,
+	// is not negative when b <= a. (A length minus the position: len(s) - 1 - i with i < len(s).)
+	fn nonNegative(mut *self, v: int): bool {
+		r := self.roots[v]
+		rv := self.f.Values[r]
+		if rv.Op != OpSub || self.wrap[r] {
+			return false
+		}
+		return self.leq(rv.Args[1], rv.Args[0], 0)
+	}
+}

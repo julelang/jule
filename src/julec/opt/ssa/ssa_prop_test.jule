@@ -1,0 +1,503 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/testing"
+
+// Property tests of the SSA infrastructure, independent of the bounds check elimination.
+//
+// The random CFGs come from a fixed-seed generator, so the tests are deterministic. They cover
+// loops, self loops, parallel edges, unreachable blocks and irreducible shapes.
+//
+//  - CFG: the predecessor and successor lists describe the same edges.
+//  - Dominators, immediate dominators and dominance frontiers are compared with naive
+//    implementations of their definitions (set based fixed point, no reverse postorder).
+//  - The iterated frontier is compared with the closure of the naive frontiers.
+//  - SSA construction is tested by interpretation: a random program of stores and loads of
+//    variables is run along random paths before and after Construct; every load must observe
+//    the same value (or the same "undefined").
+
+const propUndef = 0          // Value of a variable which was not assigned, and of OpUnknown.
+const opObserve = OpUserBase // Records the value of Args[0].
+
+struct propRng {
+	s: u64
+}
+
+impl propRng {
+	fn next(mut *self): u64 {
+		self.s ^= self.s << 13
+		self.s ^= self.s >> 7
+		self.s ^= self.s << 17
+		return self.s
+	}
+
+	// Returns a number in [0, n).
+	fn n(mut *self, n: int): int {
+		return int(self.next() % u64(n))
+	}
+}
+
+// Returns a random CFG. The entry (block 0) has no predecessors, as in the functions
+// the analysis builds.
+fn propCFG(mut r: &propRng, size: int): &CFG {
+	mut c := CFG.New()
+	mut i := 0
+	for i < size; i++ {
+		c.NewBlock()
+	}
+	i = 0
+	for i < size; i++ {
+		k := r.n(4) // 0, 1, 2 or 3 edges (the third one: a parallel or a back edge)
+		mut j := 0
+		for j < k; j++ {
+			if size == 1 {
+				break
+			}
+			mut to := 1 + r.n(size-1)
+			// Prefer the next block, so most of the graph is reachable.
+			if r.n(3) == 0 && i+1 < size {
+				to = i + 1
+			}
+			c.AddEdge(i, to)
+		}
+	}
+	return c
+}
+
+// ---- reference implementations ----
+
+// dom[b][a] reports whether a dominates b, for the reachable blocks.
+fn propNaiveDom(c: &CFG): ([]bool, [][]bool) {
+	n := len(c.Blocks)
+	mut reach := c.Reachable()
+	mut dom := make([][]bool, n)
+	for b in dom {
+		dom[b] = make([]bool, n)
+		if !reach[b] {
+			continue
+		}
+		if b == c.Entry {
+			dom[b][b] = true
+			continue
+		}
+		for a in dom[b] {
+			dom[b][a] = reach[a]
+		}
+	}
+	mut changed := true
+	for changed {
+		changed = false
+		for b in dom {
+			if !reach[b] || b == c.Entry {
+				continue
+			}
+			mut nd := make([]bool, n)
+			for a in nd {
+				nd[a] = reach[a]
+			}
+			for _, p in c.Blocks[b].Preds {
+				if !reach[p] {
+					continue
+				}
+				for a in nd {
+					nd[a] = nd[a] && dom[p][a]
+				}
+			}
+			nd[b] = true
+			for a in nd {
+				if nd[a] != dom[b][a] {
+					dom[b][a] = nd[a]
+					changed = true
+				}
+			}
+		}
+	}
+	return reach, dom
+}
+
+// Returns the immediate dominator by definition: the strict dominator which every other
+// strict dominator dominates. -1 if there is none.
+fn propNaiveIdom(c: &CFG, reach: []bool, dom: [][]bool, b: int): int {
+	if !reach[b] || b == c.Entry {
+		return -1
+	}
+	for d in dom[b] {
+		if d == b || !dom[b][d] {
+			continue
+		}
+		mut all := true
+		for e in dom[b] {
+			if e == b || e == d || !dom[b][e] {
+				continue
+			}
+			if !dom[d][e] {
+				all = false
+				break
+			}
+		}
+		if all {
+			return d
+		}
+	}
+	return -1
+}
+
+// Naive dominance frontier: b is in DF(a) if a dominates a predecessor of b but does
+// not strictly dominate b.
+fn propNaiveDF(c: &CFG, reach: []bool, dom: [][]bool, a: int, b: int): bool {
+	if !reach[a] || !reach[b] {
+		return false
+	}
+	if dom[b][a] && a != b {
+		return false
+	}
+	for _, p in c.Blocks[b].Preds {
+		if reach[p] && dom[p][a] {
+			return true
+		}
+	}
+	return false
+}
+
+fn propContains(s: []int, x: int): bool {
+	for _, y in s {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- tests ----
+
+#test
+fn testPropCFGConsistency(t: &testing::T) {
+	mut r := &propRng{s: 88172645463325252}
+	mut trial := 0
+	for trial < 200; trial++ {
+		mut c := propCFG(r, 1+r.n(12))
+		mut edges := 0
+		for _, b in c.Blocks {
+			t.Assert(len(b.Succs) == len(b.SuccIdx), "SuccIdx is parallel to Succs")
+			for i, s in b.Succs {
+				edges++
+				k := b.SuccIdx[i]
+				t.Assert(k >= 0 && k < len(c.Blocks[s].Preds), "pred index in range")
+				t.Assert(c.Blocks[s].Preds[k] == b.ID, "the pred slot of the edge names the source block")
+			}
+		}
+		mut preds := 0
+		for _, b in c.Blocks {
+			preds += len(b.Preds)
+		}
+		t.Assert(preds == edges, "every edge is in both lists")
+	}
+}
+
+#test
+fn testPropDominators(t: &testing::T) {
+	mut r := &propRng{s: 2685821657736338717}
+	mut trial := 0
+	for trial < 400; trial++ {
+		mut c := propCFG(r, 1+r.n(14))
+		d := DomTree.Build(c)
+		reach, dom := propNaiveDom(c)
+		for b in c.Blocks {
+			t.Assert(d.Reachable(b) == reach[b], "reachability")
+			t.Assert(d.Idom[b] == propNaiveIdom(c, reach, dom, b), "immediate dominator")
+			for a in c.Blocks {
+				want := reach[a] && reach[b] && dom[b][a]
+				if d.Dominates(a, b) != want {
+					t.Errorf("trial {}: Dominates({}, {}) = {}, want {}", trial, a, b, d.Dominates(a, b), want)
+					return
+				}
+				t.Assert(d.StrictlyDominates(a, b) == (want && a != b), "strict dominance")
+			}
+			// The tree: the children of a block are exactly the blocks whose idom it is.
+			for _, ch in d.Children[b] {
+				t.Assert(d.Idom[ch] == b, "child has the block as idom")
+			}
+		}
+	}
+}
+
+#test
+fn testPropFrontiers(t: &testing::T) {
+	mut r := &propRng{s: 1442695040888963407}
+	mut trial := 0
+	for trial < 400; trial++ {
+		mut c := propCFG(r, 1+r.n(14))
+		d := DomTree.Build(c)
+		reach, dom := propNaiveDom(c)
+		n := len(c.Blocks)
+		for a in c.Blocks {
+			for b in c.Blocks {
+				want := propNaiveDF(c, reach, dom, a, b)
+				if propContains(d.DF[a], b) != want {
+					t.Errorf("trial {}: {} in DF({}) = {}, want {}", trial, b, a, propContains(d.DF[a], b), want)
+					return
+				}
+			}
+			// No duplicates.
+			mut cnt := 0
+			for _, x in d.DF[a] {
+				if x == d.DF[a][0] {
+					cnt++
+				}
+			}
+			t.Assert(len(d.DF[a]) == 0 || cnt == 1, "no duplicates in a frontier")
+		}
+		// Iterated frontier of a random set of definitions: the closure of the naive frontiers.
+		mut defs := make([]int, 0, n)
+		for b in c.Blocks {
+			if r.n(3) == 0 {
+				defs = append(defs, b)
+			}
+		}
+		mut inSet := make([]bool, n)
+		for _, b in defs {
+			if reach[b] {
+				inSet[b] = true
+			}
+		}
+		mut result := make([]bool, n)
+		mut grow := true
+		for grow {
+			grow = false
+			for a in c.Blocks {
+				if !inSet[a] && !result[a] {
+					continue
+				}
+				for b in c.Blocks {
+					if propNaiveDF(c, reach, dom, a, b) && !result[b] {
+						result[b] = true
+						inSet[b] = true
+						grow = true
+					}
+				}
+			}
+		}
+		got := d.IteratedFrontier(defs)
+		for b in c.Blocks {
+			if propContains(got, b) != result[b] {
+				t.Errorf("trial {}: iterated frontier mismatch at block {}", trial, b)
+				return
+			}
+		}
+	}
+}
+
+// Hand-made shapes with known answers.
+#test
+fn testPropKnownShapes(t: &testing::T) {
+	// Irreducible: 0 -> 1, 0 -> 2, 1 <-> 2, 1 -> 3, 2 -> 3. Neither 1 nor 2 dominates the other.
+	mut c := CFG.New()
+	mut i := 0
+	for i < 4; i++ {
+		c.NewBlock()
+	}
+	c.AddEdge(0, 1)
+	c.AddEdge(0, 2)
+	c.AddEdge(1, 2)
+	c.AddEdge(2, 1)
+	c.AddEdge(1, 3)
+	c.AddEdge(2, 3)
+	d := DomTree.Build(c)
+	t.Assert(d.Idom[1] == 0 && d.Idom[2] == 0 && d.Idom[3] == 0, "idoms of the irreducible loop")
+	t.Assert(!d.Dominates(1, 2) && !d.Dominates(2, 1), "no dominance inside the irreducible loop")
+	t.Assert(propContains(d.DF[1], 2) && propContains(d.DF[2], 1), "frontiers of the irreducible loop")
+	t.Assert(propContains(d.DF[1], 3) && propContains(d.DF[2], 3), "both reach the join")
+
+	// A self loop, and a parallel edge.
+	mut c2 := CFG.New()
+	c2.NewBlock()
+	c2.NewBlock()
+	c2.NewBlock()
+	c2.AddEdge(0, 1)
+	c2.AddEdge(1, 1)
+	c2.AddEdge(1, 2)
+	c2.AddEdge(1, 2)
+	d2 := DomTree.Build(c2)
+	t.Assert(propContains(d2.DF[1], 1), "a self loop is in its own frontier")
+	t.Assert(d2.Idom[2] == 1, "join of a parallel edge")
+	t.Assert(len(d2.DF[1]) == 1, "no duplicate for the parallel edge")
+}
+
+// ---- SSA construction by interpretation ----
+
+struct propStep {
+	block: int
+	edge:  int // Index of the successor edge taken from the block, -1 at the end.
+}
+
+// Interprets the function before Construct (variables are memory) along the path.
+// Returns the observed values.
+fn propRunPre(f: &Func, path: []propStep): []int {
+	mut vars := make([]int, f.NumVars)
+	mut vals := make([]int, len(f.Values))
+	mut obs := make([]int, 0, 16)
+	for _, st in path {
+		for _, id in f.CFG.Blocks[st.block].Values {
+			v := f.Values[id]
+			match v.Op {
+			| OpConst:
+				vals[id] = int(v.Aux)
+			| OpStoreVar:
+				vars[v.Var] = vals[v.Args[0]]
+			| OpLoadVar:
+				vals[id] = vars[v.Var]
+			| opObserve:
+				obs = append(obs, vals[v.Args[0]])
+			}
+		}
+	}
+	return obs
+}
+
+// Interprets the SSA form along the same path.
+fn propRunSSA(f: &Func, path: []propStep): []int {
+	mut vals := make([]int, len(f.Values))
+	mut obs := make([]int, 0, 16)
+	mut prev := -1
+	mut prevEdge := -1
+	for _, st in path {
+		b := f.CFG.Blocks[st.block]
+		if prev != -1 {
+			// The phis read their operands for the edge which was taken, simultaneously.
+			k := f.CFG.Blocks[prev].SuccIdx[prevEdge]
+			mut ids := make([]int, 0, 4)
+			mut news := make([]int, 0, 4)
+			for _, id in b.Values {
+				v := f.Values[id]
+				if v.Op != OpPhi || v.Dead {
+					continue
+				}
+				mut x := propUndef
+				if v.Args[k] >= 0 {
+					x = vals[v.Args[k]]
+				}
+				ids = append(ids, id)
+				news = append(news, x)
+			}
+			for i, id in ids {
+				vals[id] = news[i]
+			}
+		}
+		for _, id in b.Values {
+			v := f.Values[id]
+			if v.Dead {
+				continue
+			}
+			match v.Op {
+			| OpConst:
+				vals[id] = int(v.Aux)
+			| OpUnknown:
+				vals[id] = propUndef
+			| OpCopy:
+				vals[id] = vals[v.Args[0]]
+			| opObserve:
+				obs = append(obs, vals[v.Args[0]])
+			}
+		}
+		prev = st.block
+		prevEdge = st.edge
+	}
+	return obs
+}
+
+#test
+fn testPropSSAConstruction(t: &testing::T) {
+	mut r := &propRng{s: 6364136223846793005}
+	mut trial := 0
+	for trial < 500; trial++ {
+		size := 1 + r.n(10)
+		mut f := Func.New()
+		f.CFG = propCFG(r, size)
+		nvars := 1 + r.n(3)
+		mut i := 0
+		for i < nvars; i++ {
+			f.NewVar()
+		}
+		mut next := 1
+		for b in f.CFG.Blocks {
+			mut k := r.n(5)
+			mut j := 0
+			for j < k; j++ {
+				v := r.n(nvars)
+				if r.n(2) == 0 {
+					c := f.EmitConst(b, i64(next))
+					next++
+					f.EmitStore(b, v, c)
+				} else {
+					l := f.EmitLoad(b, v)
+					f.Emit(b, opObserve, l)
+				}
+			}
+		}
+		// Random paths from the entry.
+		mut paths := make([][]propStep, 0, 12)
+		mut w := 0
+		for w < 12; w++ {
+			mut path := make([]propStep, 0, 32)
+			mut b := f.CFG.Entry
+			mut steps := 0
+			for steps < 30; steps++ {
+				succs := f.CFG.Blocks[b].Succs
+				if len(succs) == 0 {
+					path = append(path, propStep{block: b, edge: -1})
+					break
+				}
+				e := r.n(len(succs))
+				path = append(path, propStep{block: b, edge: e})
+				b = succs[e]
+			}
+			paths = append(paths, path)
+		}
+		mut pre := make([][]int, 0, len(paths))
+		for _, p in paths {
+			pre = append(pre, propRunPre(f, p))
+		}
+		Construct(f)
+		for pi, p in paths {
+			post := propRunSSA(f, p)
+			want := pre[pi]
+			if len(post) != len(want) {
+				t.Errorf("trial {}: {} observations, want {}", trial, len(post), len(want))
+				return
+			}
+			for k, x in post {
+				if x != want[k] {
+					t.Errorf("trial {} path {}: observation {} = {}, want {}", trial, pi, k, x, want[k])
+					return
+				}
+			}
+		}
+		// Structural: every operand is defined (a live value) and dominates its use.
+		for _, b in f.CFG.Blocks {
+			for _, id in b.Values {
+				v := f.Values[id]
+				if v.Dead || v.Op == OpPhi {
+					continue
+				}
+				for _, a in v.Args {
+					if a < 0 {
+						continue
+					}
+					av := f.Values[a]
+					if av.Dead {
+						t.Errorf("trial {}: value {} uses the dead value {}", trial, id, a)
+						return
+					}
+					if av.Block == b.ID {
+						continue
+					}
+					if !f.Dom.StrictlyDominates(av.Block, b.ID) {
+						t.Errorf("trial {}: operand {} of {} does not dominate its use", trial, a, id)
+						return
+					}
+				}
+			}
+		}
+	}
+}

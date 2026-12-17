@@ -41,13 +41,6 @@ struct StringConcatExpr {
 }
 
 // Intended for optimization.
-// Optimizes swap expressions, if possible.
-struct SwapExpr {
-	Left:  &sema::Value
-	Right: &sema::Value
-}
-
-// Intended for optimization.
 // Optimizes empty string comparisons.
 struct EmptyCompareExpr {
 	Expr: sema::Expr
@@ -73,21 +66,9 @@ struct MutableSlicingExpr {
 }
 
 // Intended for optimization.
-// Removes safety checks for binary expression.
-struct UnsafeBinaryExpr {
-	Node: &sema::BinaryExpr
-}
-
-// Intended for optimization.
 // Access memory without boundary checks.
 struct UnsafeIndexingExpr {
 	Node: &sema::IndexingExpr
-}
-
-// Intended for optimization.
-// Pushes append elements to the destination directly.
-struct PushToSliceExpr {
-	Base: &sema::BuiltinAppendCallExpr
 }
 
 // Intended for optimization.
@@ -104,7 +85,9 @@ struct UnsafeDerefExpr {
 }
 
 // Intended for optimization.
-// Asserts type without safety checks.
+// Asserts the dynamic type without the runtime check of the type.
+// Only created for an assertion which the dynamic assertion analysis proved to succeed on
+// every execution (see opt/dyn): the check that is dropped can never fail there.
 struct UnsafeTypeAssertionExpr {
 	Base: &sema::TypeAssertionExpr
 }
@@ -120,7 +103,6 @@ enum Expr: type {
 	sema::Expr,
 	string,  // For built-in expressions.
 	&string, // For built-in expressions.
-	&UnsafeBinaryExpr,
 	&UnsafeIndexingExpr,
 	&StringCompExpr,
 	&EmptyCompareExpr,
@@ -136,9 +118,7 @@ enum Expr: type {
 // Common group of semantic analysis stmt types and optimizer specific types.
 enum Stmt: type {
 	sema::Stmt,
-	&PushToSliceExpr,
 	&MutableSlicingExpr,
-	&SwapExpr,
 	&ErrorForwardingExpr,
 	&StringRuneIter,
 }
