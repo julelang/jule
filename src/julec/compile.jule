@@ -47,13 +47,14 @@ fn openOutput(path: string): &os::File {
 
 	os::Stat(dir) catch {
 		os::Mkdir(dir) catch {
-			julecThrow("a problem occurs when code generation")
+			julecThrow("cannot create the output directory: " + dir)
+			panic("unreachable")
 		}
 	}
 
 	return os::Create(path) catch {
-		julecThrow("a problem occurs when code generation")
-		use nil
+		julecThrow("cannot create the output file: " + path)
+		panic("unreachable")
 	}
 }
 
@@ -370,19 +371,22 @@ fn checkCompilerFlag() {
 			env::CompilerPath = "g++"
 		}
 	|:
-		julecThrow("invalid option value for --compiler: " + env::Compiler)
+		julecThrow("invalid option value for --compiler: " + env::Compiler + ", expected clang or gcc")
+		panic("unreachable")
 	}
 }
 
 fn checkTargetArch(arch: string) {
 	if arch != dist::AMD64 && arch != dist::ARM64 && arch != dist::I386 {
 		julecThrow("--target: unsupported/undefined architecture: " + arch)
+		panic("unreachable")
 	}
 }
 
 fn checkTargetOs(os: string) {
 	if os != dist::Windows && os != dist::Linux && os != dist::MacOS {
 		julecThrow("--target: unsupported/undefined operating system: " + os)
+		panic("unreachable")
 	}
 }
 
@@ -393,6 +397,7 @@ fn checkTargetPair(os: string, arch: string) {
 		}
 	}
 	julecThrow("invalid target: " + os + "-" + arch)
+	panic("unreachable")
 }
 
 fn checkTargetFlag(target: string) {
@@ -402,7 +407,8 @@ fn checkTargetFlag(target: string) {
 
 	parts := strings::Split(target, "-")
 	if len(parts) != 2 {
-		julecThrow("--target: undefined platform target format: " + target)
+		julecThrow("--target: invalid platform target format: " + target + ", expected <os>-<arch>")
+		panic("unreachable")
 	}
 
 	mut os, mut arch := parts[0], parts[1]
@@ -438,7 +444,8 @@ fn checkOptFlag(opt: string) {
 	| "L2":
 		opt::PushOptLevel(opt::L2)
 	|:
-		julecThrow("--opt: invalid optimization level: " + opt)
+		julecThrow("--opt: invalid optimization level: " + opt + ", expected L0, L1, or L2")
+		panic("unreachable")
 	}
 }
 
@@ -528,32 +535,37 @@ fn buildIR(args: []string): &obj::IR {
 
 	if len(content) == 0 {
 		julecThrow("missing compile path")
+		panic("unreachable")
 	} else if len(content) > 1 {
-		julecThrow("undefined content: " + content[1])
+		julecThrow("unexpected extra argument: " + content[1] + ", expected a single compile path")
+		panic("unreachable")
 	}
 	mut path := filepath::Abs(content[0]) catch {
-		julecThrow("compile path could not processed because of a problem")
-		use "" // unreachable
+		julecThrow("cannot resolve the absolute path of the compile path")
+		panic("unreachable")
 	}
 
 	// Check standard library.
 	inf := os::Stat(build::PathStdlib()) catch {
-		julecThrow("standard library is not exist")
-		return nil // Avoid error.
+		julecThrow("standard library directory not found: " + build::PathStdlib())
+		panic("unreachable")
 	}
 	if !inf.IsDir() {
-		julecThrow("standard library is not exist")
+		julecThrow("standard library directory not found: " + build::PathStdlib())
+		panic("unreachable")
 	}
 
 	mut ir, logs := obj::IR.Build(path, semaFlags)
 
 	if ir == nil && logs == nil {
 		julecThrow("no file in entry package: " + conv::Quote(path))
+		panic("unreachable")
 	}
 
 	if logs != nil {
 		log::Logs(&logs)
 		julecThrow("")
+		panic("unreachable")
 	}
 
 	return ir
@@ -579,7 +591,8 @@ fn codegenSingleUnit(mut ir: &obj::IR) {
 
 	mut file := openOutput(compilePath)
 	file.Write(unsafe { oc.Buf.Buf() }) catch {
-		julecThrow("object code could not write")
+		julecThrow("cannot write the generated code to the output file")
+		panic("unreachable")
 	}
 	file.Close()!
 
@@ -604,7 +617,8 @@ fn build(mut args: []string) {
 		const Extern = false
 		meta::Program.EntryPoint = ir.Main.FindFunc(jule::EntryPoint, Extern)
 		if meta::Program.EntryPoint == nil {
-			julecThrow("entry point missing")
+			julecThrow("entry point function `main` is missing in the main package")
+			panic("unreachable")
 		}
 	}
 
