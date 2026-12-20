@@ -210,11 +210,11 @@ impl parser {
 
 	fn buildDirective(mut *self, mut tokens: []&token::Token): &ast::Directive {
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "missing directive name after `#`")
 			return nil
 		}
 		if tokens[1].Column != tokens[0].Column+1 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "directive name must immediately follow `#` without whitespace")
 			return nil
 		}
 
@@ -236,7 +236,7 @@ impl parser {
 		// Don't append if already added this directive.
 		for _, pd in self.directives {
 			if d.Tag.Kind == pd.Tag.Kind {
-				self.pushErr(d.Tag, "directive @ is already used", conv::Quote(d.Tag.Kind))
+				self.pushErr(d.Tag, "directive `#@` is specified more than once for the same declaration", d.Tag.Kind)
 				return
 			}
 		}
@@ -270,7 +270,7 @@ impl parser {
 	fn buildTypeAliasDecl(mut &self, mut tokens: []&token::Token): &ast::TypeAlias {
 		mut i := 1 // Skip "type" keyword.
 		if i >= len(tokens) {
-			self.pushErr(tokens[i-1], "invalid syntax")
+			self.pushErr(tokens[i-1], "missing name in type alias declaration")
 			return nil
 		}
 		mut tad := &ast::TypeAlias{
@@ -279,12 +279,11 @@ impl parser {
 		}
 		mut token := tokens[i]
 		if !self.isIdent(token) {
-			self.pushErr(token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(token, "expected identifier as type alias name, found `@`", token.Kind)
 		}
 		i++
 		if i >= len(tokens) {
-			self.pushErr(tokens[i-1], "invalid syntax")
+			self.pushErr(tokens[i-1], "incomplete type alias declaration: expected `:` or `=` after the name")
 			return tad
 		}
 		token = tokens[i]
@@ -294,7 +293,7 @@ impl parser {
 			tad.Generics = self.buildGenerics(genericsTokens, token)
 		}
 		if i >= len(tokens) {
-			self.pushErr(tokens[i-1], "invalid syntax")
+			self.pushErr(tokens[i-1], "incomplete type alias declaration: expected `:` or `=` after the name")
 			return tad
 		}
 		token = tokens[i]
@@ -306,19 +305,18 @@ impl parser {
 		| token::ASSIGN:
 			break
 		|:
-			self.pushErr(tokens[i-1], "invalid syntax")
-			self.pushSuggestion("expected : or =")
+			self.pushErr(tokens[i-1], "expected `:` or `=` after the type alias name, found `@`", token.Kind)
 			return tad
 		}
 		i++
 		if i >= len(tokens) {
-			self.pushErr(tokens[i-1], "missing type")
+			self.pushErr(tokens[i-1], "missing aliased type in type alias declaration")
 			return tad
 		}
 		mut t, ok := self.buildType(tokens, &i, true)
 		tad.Type = t
 		if ok && i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after the type in type alias declaration", tokens[i].Kind)
 		}
 		if mod::IsPub(tad.Name) {
 			tad.Flags |= ast::F_PUBLIC
@@ -330,14 +328,14 @@ impl parser {
 		mut i := 1 // Point to open parentheses.
 		mut rangeTokens := range(&i, token::LPAREN, token::RPAREN, tokens)
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after the constant group", tokens[i].Kind)
 		}
 		let mut scan: scanner
 		let mut stmt: stmt
 		scan.init(rangeTokens)
 		mut next := scan.next(&stmt)
 		if !next {
-			self.pushErr(tokens[0], "variable group cannot be empty")
+			self.pushErr(tokens[0], "constant variable group cannot be empty")
 			return nil
 		}
 		mut group := make([]&ast::Var, 0, 1)
@@ -363,7 +361,7 @@ impl parser {
 		if tok.ID == token::COLON {
 			i++ // Skip type annotation operator (:)
 			if i >= len(tokens) || tokens[i].ID == token::ASSIGN {
-				self.pushErr(tok, "missing type")
+				self.pushErr(tok, "missing type after `:` in variable declaration")
 				return
 			}
 			mut t, ok := self.buildType(tokens, &i, true)
@@ -377,14 +375,14 @@ impl parser {
 		}
 
 		if tok.ID != token::ASSIGN {
-			self.pushErr(tok, "invalid syntax")
+			self.pushErr(tok, "expected `=` in variable declaration, found `@`", tok.Kind)
 			return
 		}
 		v.Op = tok
 
 		mut exprTokens := tokens[i+1:]
 		if len(exprTokens) == 0 {
-			self.pushErr(tok, "missing expression")
+			self.pushErr(tok, "missing initializer expression after `=` in variable declaration")
 			return
 		}
 		v.X = self.buildExpr(exprTokens)
@@ -393,8 +391,7 @@ impl parser {
 	fn buildVarCommon(mut &self, mut v: &ast::Var, mut tokens: []&token::Token) {
 		v.Token = tokens[0]
 		if !self.isIdent(v.Token) {
-			self.pushErr(v.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(v.Token, "expected identifier as variable name, found `@`", v.Token.Kind)
 			return
 		}
 		v.Name = v.Token.Kind
@@ -415,7 +412,7 @@ impl parser {
 			// Initialize 1 for skip the let keyword
 			if len(*tokens) == 1 {
 				*tokens = nil
-				self.pushErr(tok, "invalid syntax")
+				self.pushErr(tok, "missing variable name after `let`")
 				return
 			}
 			*tokens = (*tokens)[1:]
@@ -429,7 +426,7 @@ impl parser {
 			*tokens = (*tokens)[1:]
 		|:
 			*tokens = nil
-			self.pushErr(tok, "invalid syntax")
+			self.pushErr(tok, "expected `let` or `const` at the start of a variable declaration, found `@`", tok.Kind)
 		}
 	}
 
@@ -446,7 +443,7 @@ impl parser {
 			if tokens != nil {
 				// Log error if tokens != nil, if tokens is nil, an error already logged.
 				// Avoid duplicated errors.
-				self.pushErr(v.Token, "invalid syntax")
+				self.pushErr(v.Token, "incomplete variable declaration: missing variable name")
 			}
 			return nil
 		}
@@ -459,8 +456,7 @@ impl parser {
 		}
 		self.buildVarCommon(v, tokens)
 		if v.Type == nil && v.X == nil {
-			self.pushErr(v.Token, "invalid syntax")
-			self.pushSuggestion("expected type declaration or expression for variable")
+			self.pushErr(v.Token, "variable declaration needs a type annotation or an initializer expression")
 			return nil
 		}
 		return v
@@ -471,17 +467,16 @@ impl parser {
 			Token: tokens[0],
 		}
 		if g.Token.ID != token::NAME {
-			self.pushErr(g.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(g.Token, "expected identifier as generic parameter name, found `@`", g.Token.Kind)
 		}
 		g.Name = g.Token.Kind
 		if len(tokens) > 1 {
 			if tokens[1].ID != token::COLON {
-				self.pushErr(tokens[1], "invalid syntax")
+				self.pushErr(tokens[1], "expected `:` before the constraint of generic parameter `@`, found `@`", g.Name, tokens[1].Kind)
 				return nil
 			}
 			if len(tokens) == 2 {
-				self.pushErr(tokens[1], "missing expression")
+				self.pushErr(tokens[1], "missing constraint after `:` for generic parameter `@`", g.Name)
 				return nil
 			}
 			mut constraintTokens := tokens[2:]
@@ -498,14 +493,14 @@ impl parser {
 					mask.Deep = true
 					i++
 					if i >= len(part) {
-						self.pushErr(part[0], "operator ~ expects type")
+						self.pushErr(part[0], "operator `~` must be followed by a type in generic constraint")
 						continue
 					}
 				}
 				mask.Type, _ = self.buildType(part, &i, true)
 				g.Constraint.Mask = append(g.Constraint.Mask, mask)
 				if i < len(part) {
-					self.pushErr(part[i], "invalid syntax")
+					self.pushErr(part[i], "unexpected token `@` in generic constraint", part[i].Kind)
 				}
 			}
 		}
@@ -514,7 +509,7 @@ impl parser {
 
 	fn buildGenerics(mut &self, mut tokens: []&token::Token, errorToken: &token::Token): []&ast::Generic {
 		if len(tokens) == 0 {
-			self.pushErr(errorToken, "missing expression")
+			self.pushErr(errorToken, "generic parameter list cannot be empty")
 			return nil
 		}
 
@@ -543,7 +538,7 @@ impl parser {
 		if tokens[0].ID == token::MUT {
 			param.Flags |= ast::F_MUTABLE
 			if len(tokens) == 1 {
-				self.pushErr(tokens[0], "invalid syntax")
+				self.pushErr(tokens[0], "missing parameter after `mut`")
 				return nil
 			}
 			tokens = tokens[1:]
@@ -559,13 +554,13 @@ impl parser {
 			name.WriteString("*")!
 		| token::SELF:
 			param.Token = tokens[0] // avoid nil error because of nil token
-			self.pushErr(tokens[0], "expected * or & before self receiver")
+			self.pushErr(tokens[0], "expected `*` or `&` before `self`, like `*self` or `&self` (optionally preceded by `mut`)")
 			return param
 		|:
 			return nil
 		}
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "expected `self` after `@` in receiver parameter", tokens[0].Kind)
 			return nil
 		}
 		if tokens[1].ID != token::SELF {
@@ -574,7 +569,7 @@ impl parser {
 		name.WriteString("self")!
 		param.Token = tokens[1]
 		if len(tokens) != 2 {
-			self.pushErr(tokens[1], "invalid syntax")
+			self.pushErr(tokens[1], "unexpected token `@` after receiver parameter", tokens[2].Kind)
 		}
 
 		param.Name = name.String()
@@ -589,7 +584,7 @@ impl parser {
 			}
 
 			if param.Flags&ast::F_VARIADIC != 0 {
-				self.pushErr(token, "parameter is already variadic")
+				self.pushErr(token, "duplicate `...` in parameter type, a parameter can be variadic only once")
 				continue
 			}
 			param.Flags |= ast::F_VARIADIC
@@ -605,7 +600,7 @@ impl parser {
 
 		param.Type, _ = self.buildType(tokens, &i, true)
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after parameter type", tokens[i].Kind)
 		}
 	}
 
@@ -616,7 +611,7 @@ impl parser {
 			param.Name = tok.Kind
 			return
 		} else if len(tokens) < 3 {
-			self.pushErr(tok, "missing type")
+			self.pushErr(tok, "missing type for parameter `@`", tok.Kind)
 			return
 		}
 		if tokens[1].ID != token::COLON {
@@ -638,7 +633,7 @@ impl parser {
 		if param.Token.ID == token::MUT {
 			param.Flags |= ast::F_MUTABLE
 			if len(tokens) == 1 {
-				self.pushErr(tokens[0], "invalid syntax")
+				self.pushErr(tokens[0], "missing parameter after `mut`")
 				return nil
 			}
 			tokens = tokens[1:]
@@ -649,7 +644,7 @@ impl parser {
 		if len(tokens) >= 3 {
 			if param.Token.ID == token::AND {
 				if len(tokens) == 1 {
-					self.pushErr(tokens[0], "invalid syntax")
+					self.pushErr(tokens[0], "missing parameter name after `&`")
 					return nil
 				}
 
@@ -678,7 +673,7 @@ impl parser {
 				continue
 			}
 			if param.Token == nil {
-				self.pushErr(param.Token, "missing type")
+				self.pushErr(param.Token, "missing type for parameter")
 			} else {
 				param.Type = &ast::Expr{
 					Token: param.Token,
@@ -738,7 +733,7 @@ impl parser {
 		if len(parts) == 0 {
 			// Make sure there is no error before complain.
 			if len(errs) == 0 {
-				self.pushErr(lparen, "missing type")
+				self.pushErr(lparen, "return type list cannot be empty")
 			}
 			return
 		}
@@ -758,7 +753,7 @@ impl parser {
 				if token.ID == token::COLON {
 					offset = 2
 					if len(part) < 3 {
-						self.pushErr(token, "missing type")
+						self.pushErr(token, "missing type after `:` in return type list")
 						continue
 					}
 				}
@@ -775,7 +770,7 @@ impl parser {
 
 			mut tk, _ := self.buildType(part, &offset, true)
 			if offset < len(part) {
-				self.pushErr(part[offset], "invalid syntax")
+				self.pushErr(part[offset], "unexpected token `@` in return type list", part[offset].Kind)
 			}
 			types = append(types, tk)
 		}
@@ -818,7 +813,7 @@ impl parser {
 			return
 		| token::COLON:
 			if *i+1 >= len(tokens) {
-				self.pushErr(token, "missing type")
+				self.pushErr(token, "missing return type after `:`")
 				return
 			}
 
@@ -829,7 +824,7 @@ impl parser {
 				ok = self.buildMultiReturnType(t, tokens, i)
 				return
 			| token::LBRACE:
-				self.pushErr(token, "missing type")
+				self.pushErr(token, "missing return type after `:`")
 				return
 			}
 			t.Type, ok = self.buildType(tokens, i, true)
@@ -838,7 +833,7 @@ impl parser {
 		if !expr {
 			ok = false
 			*i++
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "unexpected token `@` after function parameters, expected `:` followed by a return type, or the function body", token.Kind)
 		} else {
 			// No return type, but this is an expression.
 			// Report true, following tokens will be handled by the caller.
@@ -860,7 +855,7 @@ impl parser {
 			f.Flags |= ast::F_UNSAFE
 			*i++
 			if *i >= len(tokens) {
-				self.pushErr(f.Token, "invalid syntax")
+				self.pushErr(f.Token, "expected `fn` after `unsafe`")
 				return nil
 			}
 			f.Token = tokens[*i]
@@ -868,20 +863,20 @@ impl parser {
 
 		// Detect fn keyword.
 		if f.Token.ID != token::FN {
-			self.pushErr(f.Token, "expected `fn` keyword")
+			self.pushErr(f.Token, "expected `fn` keyword, found `@`", f.Token.Kind)
 			return nil
 		}
 
 		*i++
 		if *i >= len(tokens) {
-			self.pushErr(f.Token, "invalid syntax")
+			self.pushErr(f.Token, "incomplete function declaration: expected a function name or parameter list after `fn`")
 			return nil
 		}
 		tok := tokens[*i]
 		if self.isIdent(tok) {
 			*i++
 			if *i >= len(tokens) {
-				self.pushErr(f.Token, "invalid syntax")
+				self.pushErr(f.Token, "missing parameter list after function name `@`", tok.Kind)
 				return nil
 			}
 			f.Name = tok.Kind
@@ -896,7 +891,7 @@ impl parser {
 		}
 
 		if tokens[*i].ID != token::LPAREN {
-			self.pushErr(tokens[*i], "missing function parentheses")
+			self.pushErr(tokens[*i], "expected `(` to start the parameter list, found `@`", tokens[*i].Kind)
 			return nil
 		}
 
@@ -938,13 +933,13 @@ impl parser {
 		}
 		if prototype {
 			if *i < len(tokens) {
-				self.pushErr(tokens[*i], "invalid syntax")
+				self.pushErr(tokens[*i], "unexpected token `@` after function prototype", tokens[*i].Kind)
 			}
 			return f
 		}
 
 		if *i >= len(tokens) {
-			self.pushErr(f.Token, "missing function body")
+			self.pushErr(f.Token, "missing function body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
@@ -953,10 +948,10 @@ impl parser {
 			f.Scope = self.buildScope(blockTokens, tokens[*i-1])
 			f.Scope.Flags |= f.Flags & ast::F_UNSAFE
 			if *i < len(tokens) {
-				self.pushErr(tokens[*i], "invalid syntax")
+				self.pushErr(tokens[*i], "unexpected token `@` after function body", tokens[*i].Kind)
 			}
 		} else {
-			self.pushErr(tokens[*i], "missing function body")
+			self.pushErr(tokens[*i], "expected `{` to start the function body, found `@`", tokens[*i].Kind)
 			self.scan.stop()
 			return nil
 		}
@@ -966,7 +961,7 @@ impl parser {
 	fn parseUseDecl(mut *self, mut decl: &ast::Use, mut tokens: []&token::Token) {
 		mut token := tokens[0]
 		if token.ID != token::NAME && token.ID != token::STRING && token.Kind[0] != '"' {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "expected package path string or alias identifier after `use`, found `@`", token.Kind)
 			return
 		}
 
@@ -974,19 +969,18 @@ impl parser {
 			decl.Alias = token
 			tokens = tokens[1:]
 			if len(tokens) == 0 {
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "missing package path after alias `@` in use declaration", token.Kind)
 				return
 			}
 			token = tokens[0]
 			if token.ID != token::STRING || token.Kind[0] != '"' {
-				self.pushErr(token, "invalid expression")
-				self.pushSuggestion(`expected string literal, like "string"`)
+				self.pushErr(token, "expected package path as a string literal after the alias, found `@`", token.Kind)
 				return
 			}
 		}
 
 		if len(tokens) > 1 {
-			self.pushErr(tokens[1], "invalid syntax")
+			self.pushErr(tokens[1], "unexpected token `@` after the package path in use declaration", tokens[1].Kind)
 			return
 		}
 
@@ -999,7 +993,7 @@ impl parser {
 			Flags: flags,
 		}
 		if len(tokens) < 2 {
-			self.pushErr(decl.Token, "path is missing of use declaration")
+			self.pushErr(decl.Token, "missing package path in use declaration")
 			return nil
 		}
 		tokens = tokens[1:] // Skip "use" keyword.
@@ -1036,7 +1030,7 @@ impl parser {
 				mut j := 0
 				mut kind, _ := self.buildType(kindTokens, &j, true)
 				if j < len(kindTokens) {
-					self.pushErr(kindTokens[j], "invalid syntax")
+					self.pushErr(kindTokens[j], "unexpected token `@` in type-enum item type", kindTokens[j].Kind)
 				}
 				return kind
 			}
@@ -1056,7 +1050,7 @@ impl parser {
 			if item.Token.ID == token::NAME && len(tokens)-i > 2 {
 				t = tokens[i+1]
 				if t.ID == token::ASSIGN {
-					self.pushErr(t, "type-enums does not supports named fields")
+					self.pushErr(t, "type-enum items cannot be named, each item must be just a type")
 					return nil
 				}
 			}
@@ -1073,18 +1067,17 @@ impl parser {
 			Token: tokens[i],
 		}
 		if e.Token.ID != token::NAME {
-			self.pushErr(e.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(e.Token, "expected identifier as type-enum name, found `@`", e.Token.Kind)
 		}
 		e.Name = e.Token.Kind
 		i += 3 // Skip "identifier: type" tokens.
 		mut itemTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if itemTokens == nil {
-			self.pushErr(e.Token, "missing type-enum body")
+			self.pushErr(e.Token, "missing type-enum body, expected `{`")
 			self.scan.stop()
 			return e
 		} else if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after type-enum body", tokens[i].Kind)
 		}
 		if mod::IsPub(e.Name) {
 			e.Flags |= ast::F_PUBLIC
@@ -1134,8 +1127,7 @@ impl parser {
 			mut item := new(ast::EnumItem)
 			item.Token = t
 			if item.Token.ID != token::NAME {
-				self.pushErr(item.Token, "invalid syntax")
-				self.pushSuggestion("give an identifier because identifier expected")
+				self.pushErr(item.Token, "expected identifier as enum item name, found `@`", item.Token.Kind)
 			}
 			item.Name = item.Token.Kind
 			if i+1 >= len(tokens) || tokens[i+1].ID == token::COMMA {
@@ -1149,12 +1141,11 @@ impl parser {
 			t = tokens[i]
 			i++
 			if t.ID != token::ASSIGN {
-				self.pushErr(t, "invalid syntax")
-				self.pushSuggestion("expected = to assign expression")
+				self.pushErr(t, "expected `=` or `,` after enum item name, found `@`", t.Kind)
 				continue
 			}
 			if i >= len(tokens) || tokens[i].ID == token::COMMA {
-				self.pushErr(t, "missing expression")
+				self.pushErr(t, "missing value expression after `=` in enum item")
 				continue
 			}
 			item.X = self.buildEnumItemExpr(&i, tokens)
@@ -1165,27 +1156,26 @@ impl parser {
 
 	fn buildEnum(mut &self, mut tokens: []&token::Token): &ast::Enum {
 		if len(tokens) < 3 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "incomplete enum declaration: expected a name followed by a `{ ... }` body")
 			return nil
 		}
 		mut e := &ast::Enum{
 			Token: tokens[1],
 		}
 		if e.Token.ID != token::NAME {
-			self.pushErr(e.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(e.Token, "expected identifier as enum name, found `@`", e.Token.Kind)
 		}
 		e.Name = e.Token.Kind
 		mut i := 2
 		if tokens[i].ID == token::COLON {
 			i++
 			if i >= len(tokens) {
-				self.pushErr(tokens[i-1], "invalid syntax")
+				self.pushErr(tokens[i-1], "missing enum type after `:`")
 				return e
 			}
 			e.Type, _ = self.buildType(tokens, &i, true)
 			if i >= len(tokens) {
-				self.pushErr(e.Token, "missing enum body")
+				self.pushErr(e.Token, "missing enum body, expected `{`")
 				self.scan.stop()
 				return e
 			}
@@ -1194,11 +1184,11 @@ impl parser {
 		}
 		mut itemTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if itemTokens == nil {
-			self.pushErr(e.Token, "missing enum body")
+			self.pushErr(e.Token, "missing enum body, expected `{`")
 			self.scan.stop()
 			return e
 		} else if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after enum body", tokens[i].Kind)
 		}
 		if mod::IsPub(e.Name) {
 			e.Flags |= ast::F_PUBLIC
@@ -1223,7 +1213,7 @@ impl parser {
 		if tokens[0].ID == token::MUT {
 			f.Flags |= ast::F_MUTABLE
 			if len(tokens) == 1 {
-				self.pushErr(tokens[0], "invalid syntax")
+				self.pushErr(tokens[0], "missing field name after `mut`")
 				return nil
 			}
 			tokens = tokens[1:]
@@ -1231,17 +1221,16 @@ impl parser {
 
 		f.Token = tokens[0]
 		if f.Token.ID != token::NAME {
-			self.pushErr(f.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(f.Token, "expected identifier as field name, found `@`", f.Token.Kind)
 			return nil
 		}
 		f.Name = f.Token.Kind
 
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "missing type")
+			self.pushErr(tokens[0], "missing type for field `@`, expected `:` followed by a type", f.Name)
 			return nil
 		} else if len(tokens) < 3 || tokens[1].ID != token::COLON {
-			self.pushErr(tokens[1], "missing type")
+			self.pushErr(tokens[1], "missing type for field `@`, expected `:` followed by a type", f.Name)
 			return nil
 		}
 
@@ -1254,10 +1243,10 @@ impl parser {
 				f.Tag = token
 				i++
 				if i < len(tokens) {
-					self.pushErr(tokens[i], "invalid syntax")
+					self.pushErr(tokens[i], "unexpected token `@` after field tag", tokens[i].Kind)
 				}
 			} else {
-				self.pushErr(tokens[i], "invalid syntax")
+				self.pushErr(tokens[i], "unexpected token `@` after field type, expected an optional string tag or the end of the field", tokens[i].Kind)
 			}
 		}
 		if mod::IsPub(f.Name) {
@@ -1281,7 +1270,7 @@ impl parser {
 
 	fn buildStructDecl(mut &self, mut tokens: []&token::Token): &ast::Struct {
 		if len(tokens) < 3 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "incomplete struct declaration: expected a name followed by a `{ ... }` body")
 			return nil
 		}
 
@@ -1290,12 +1279,11 @@ impl parser {
 			Token: tokens[i],
 		}
 		if !self.isIdent(s.Token) {
-			self.pushErr(s.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(s.Token, "expected identifier as struct name, found `@`", s.Token.Kind)
 		}
 		i++
 		if i >= len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "missing struct body, expected `{` after the struct name")
 			return s
 		}
 		s.Name = s.Token.Kind
@@ -1306,18 +1294,18 @@ impl parser {
 			s.Generics = self.buildGenerics(genericsTokens, errorToken)
 		}
 		if i >= len(tokens) {
-			self.pushErr(tokens[i-1], "missing struct body")
+			self.pushErr(tokens[i-1], "missing struct body, expected `{`")
 			return s
 		}
 
 		mut bodyTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if bodyTokens == nil {
-			self.pushErr(s.Token, "missing struct body")
+			self.pushErr(s.Token, "missing struct body, expected `{`")
 			self.scan.stop()
 			return s
 		}
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after struct body", tokens[i].Kind)
 		}
 		if mod::IsPub(s.Name) {
 			s.Flags |= ast::F_PUBLIC
@@ -1331,7 +1319,7 @@ impl parser {
 		if len(f.Params) == 0 {
 			f.Flags |= ast::F_STATIC
 			if mustRecv {
-				self.pushErr(f.Token, "missing receiver parameter")
+				self.pushErr(f.Token, "trait method must declare a `self` receiver parameter")
 			}
 			return
 		}
@@ -1339,7 +1327,7 @@ impl parser {
 		if !param.IsSelf() {
 			f.Flags |= ast::F_STATIC
 			if mustRecv {
-				self.pushErr(f.Token, "missing receiver parameter")
+				self.pushErr(f.Token, "trait method must declare a `self` receiver parameter")
 			}
 		}
 	}
@@ -1362,7 +1350,7 @@ impl parser {
 				}
 				self.checkMethodReceiver(f, true)
 				if len(f.Generics) > 0 {
-					self.pushErr(f.Token, "trait methods cannot have generic types")
+					self.pushErr(f.Token, "trait methods cannot have generic parameters")
 				}
 				t.Methods = append(t.Methods, f)
 			|:
@@ -1372,7 +1360,7 @@ impl parser {
 					break
 				}
 				if i < len(tokens) {
-					self.pushErr(tokens[i], "invalid syntax")
+					self.pushErr(tokens[i], "unexpected token `@` after inherited trait type", tokens[i].Kind)
 				}
 				t.Inherits = append(t.Inherits, ti)
 			}
@@ -1381,26 +1369,25 @@ impl parser {
 
 	fn buildTraitDecl(mut &self, mut tokens: []&token::Token): &ast::Trait {
 		if len(tokens) < 3 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "incomplete trait declaration: expected a name followed by a `{ ... }` body")
 			return nil
 		}
 		mut t := &ast::Trait{
 			Token: tokens[1],
 		}
 		if t.Token.ID != token::NAME {
-			self.pushErr(t.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(t.Token, "expected identifier as trait name, found `@`", t.Token.Kind)
 		}
 		t.Name = t.Token.Kind
 		mut i := 2
 		mut bodyTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if bodyTokens == nil {
-			self.pushErr(t.Token, "missing trait body")
+			self.pushErr(t.Token, "missing trait body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after trait body", tokens[i].Kind)
 		}
 		if mod::IsPub(t.Name) {
 			t.Flags |= ast::F_PUBLIC
@@ -1430,7 +1417,7 @@ impl parser {
 				self.pushErr(v.Token, "external variables cannot be constant")
 			}
 			if v.X != nil {
-				self.pushErr(v.Token, "external variables cannot have expressions")
+				self.pushErr(v.Token, "external variables cannot have initializer expressions")
 			}
 		}
 		return v
@@ -1462,7 +1449,7 @@ impl parser {
 
 	fn buildExternUse(mut &self, mut tokens: []&token::Token): &ast::Use {
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "invalid syntax")
+			self.pushErr(tokens[0], "missing package path in extern use declaration")
 			return nil
 		}
 		tokens = tokens[1:] // Remove the extern keyword.
@@ -1473,7 +1460,7 @@ impl parser {
 	fn buildExtern(mut &self, mut tokens: []&token::Token): (data: ast::NodeData) {
 		mut token := tokens[0]
 		if len(tokens) == 1 {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "missing declaration after `extern`, expected `fn`, `unsafe fn`, `let`, `const`, `struct`, `type`, or `use`")
 			return nil
 		}
 
@@ -1496,7 +1483,7 @@ impl parser {
 		| token::TYPE:
 			data = self.buildExternTypeAlias(tokens)
 		|:
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "unexpected token `@` after `extern`, expected `fn`, `unsafe fn`, `let`, `const`, `struct`, `type`, or `use`", token.Kind)
 		}
 		self.mode = mode // Restore the parser mode.
 		return
@@ -1507,7 +1494,7 @@ impl parser {
 		mut token := tokens[i]
 		if token.ID == token::UNSAFE {
 			if i+1 >= len(tokens) {
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "expected `fn` after `unsafe`")
 				return nil
 			}
 			i++
@@ -1515,7 +1502,7 @@ impl parser {
 		}
 
 		if token.ID != token::FN {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "expected `fn` after `unsafe`, found `@`", token.Kind)
 			return nil
 		}
 
@@ -1546,7 +1533,7 @@ impl parser {
 					ipl.Methods = append(ipl.Methods, f)
 				}
 			|:
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "expected a method declaration starting with `fn` or `unsafe fn` in impl body, found `@`", token.Kind)
 				continue
 			}
 		}
@@ -1555,7 +1542,7 @@ impl parser {
 	fn buildImpl(mut &self, mut tokens: []&token::Token): &ast::Impl {
 		mut token := tokens[0]
 		if len(tokens) < 2 {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "incomplete impl declaration: expected a type followed by a `{ ... }` body")
 			return nil
 		}
 
@@ -1566,7 +1553,7 @@ impl parser {
 			return nil
 		}
 		if i >= len(tokens) {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "incomplete impl declaration: expected `for` or `{` after the type")
 			return nil
 		}
 
@@ -1583,13 +1570,13 @@ impl parser {
 				ipl.Base, ipl.Dest = ipl.Dest, ipl.Base
 				goto body
 			}
-			self.pushErr(token, "missing impl body")
+			self.pushErr(token, "expected `for` or `{` after the impl type, found `@`", token.Kind)
 			self.scan.stop()
 			return nil
 		}
 		i++
 		if i >= len(tokens) {
-			self.pushErr(token, "missing impl body")
+			self.pushErr(token, "missing destination type after `for` in impl declaration")
 			self.scan.stop()
 			return nil
 		}
@@ -1599,7 +1586,7 @@ impl parser {
 			return nil
 		}
 		if i >= len(tokens) {
-			self.pushErr(token, "missing impl body")
+			self.pushErr(token, "missing impl body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
@@ -1607,12 +1594,12 @@ impl parser {
 	body:
 		mut bodyTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if bodyTokens == nil {
-			self.pushErr(token, "missing impl body")
+			self.pushErr(token, "missing impl body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after impl body", tokens[i].Kind)
 		}
 		ipl.End = tokens[i-1]
 		self.parseImplBody(ipl, bodyTokens)
@@ -1651,7 +1638,7 @@ impl parser {
 		| token::EXTERN:
 			return self.buildExtern(tokens)
 		|:
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "expected a declaration at file scope, found `@`", token.Kind)
 			return nil
 		}
 	}
@@ -1691,7 +1678,7 @@ impl parser {
 	fn pushUseDecl(mut &self, mut decl: &ast::Use) {
 		self.ast.UseDecls = append(self.ast.UseDecls, decl)
 		if len(self.ast.Nodes) > 0 {
-			self.pushErr(decl.Token, "use declarations must appear before other declarations")
+			self.pushErr(decl.Token, "use declarations must appear before all other declarations in a file")
 		}
 	}
 
@@ -1732,7 +1719,7 @@ impl parser {
 
 		self.applyMeta(node)
 		if len(self.directives) != 0 {
-			self.pushErr(self.directives[0].Tag, "unused directive")
+			self.pushErr(self.directives[0].Tag, "directive `#@` was not applied, directives must precede a function, variable, or struct declaration", self.directives[0].Tag.Kind)
 		}
 		self.directives = nil
 		return node
@@ -1763,11 +1750,11 @@ impl parser {
 	fn pushWrongOrderCloseErr(mut *self, t: &token::Token, tokens: []&token::Token, &ranges: *[]int) {
 		match tokens[(*ranges)[len(*ranges)-1]].ID {
 		| token::LPAREN:
-			self.pushErr(t, "expected parentheses close )")
+			self.pushErr(t, "mismatched closing `@`, expected `)` to close the innermost open `(`", t.Kind)
 		| token::LBRACE:
-			self.pushErr(t, "expected brace close }")
+			self.pushErr(t, "mismatched closing `@`, expected `}` to close the innermost open `{`", t.Kind)
 		| token::LBRACK:
-			self.pushErr(t, "expected bracket close ]")
+			self.pushErr(t, "mismatched closing `@`, expected `]` to close the innermost open `[`", t.Kind)
 		}
 	}
 
@@ -1776,11 +1763,11 @@ impl parser {
 		if n == 0 {
 			match t.ID {
 			| token::RBRACK:
-				self.pushErr(t, "extra closed bracket ]")
+				self.pushErr(t, "unmatched closing `]` without a corresponding `[`")
 			| token::RBRACE:
-				self.pushErr(t, "extra closed brace }")
+				self.pushErr(t, "unmatched closing `}` without a corresponding `{`")
 			| token::RPAREN:
-				self.pushErr(t, "extra closed parentheses )")
+				self.pushErr(t, "unmatched closing `)` without a corresponding `(`")
 			}
 			return
 		} else if tokens[(*ranges)[n-1]].ID != left {
@@ -1811,11 +1798,11 @@ impl parser {
 			token := tokens[i]
 			match token.ID {
 			| token::LPAREN:
-				self.pushErr(token, "parentheses open but not closed, expected )")
+				self.pushErr(token, "unclosed `(`, expected a matching `)`")
 			| token::LBRACE:
-				self.pushErr(token, "brace open but not closed, expected }")
+				self.pushErr(token, "unclosed `{`, expected a matching `}`")
 			| token::LBRACK:
-				self.pushErr(token, "bracket open but not closed, expected ]")
+				self.pushErr(token, "unclosed `[`, expected a matching `]`")
 			}
 		}
 	}
@@ -1864,7 +1851,7 @@ impl parser {
 		}
 
 		if len(self.directives) != 0 {
-			self.pushErr(self.directives[0].Tag, "unused directive")
+			self.pushErr(self.directives[0].Tag, "directive `#@` is not followed by a declaration", self.directives[0].Tag.Kind)
 		}
 	}
 }

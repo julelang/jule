@@ -126,15 +126,15 @@ impl exprBuilder {
 		let mut list: []&ast::Expr
 		for !self.eof() && self.t.ID != token::RBRACK {
 			list = append(list, self.parse())
-			if !self.atComma(token::RBRACK, "expected , or ]") {
+			if !self.atComma(token::RBRACK, "expected `,` or `]`") {
 				break
 			}
 			self.next()
 		}
 		mut rbrack := self.t
-		self.expect(token::RBRACK, "expected ]")
+		self.expect(token::RBRACK, "expected `]`")
 		if len(list) == 0 {
-			self.pushErr(lbrack, "expected type for generic instance")
+			self.pushErr(lbrack, "generic instance needs at least one type argument")
 			return nil
 		}
 		return packIndexExpr(typ, lbrack, list, rbrack)
@@ -196,7 +196,7 @@ impl exprBuilder {
 
 	fn parseArrayType(mut *self, mut lbrack: &token::Token, mut len: &ast::Expr): &ast::Expr {
 		if self.eof() {
-			self.pushErr(self.t, "unexpected EOF; expecting ]")
+			self.pushErr(self.t, "unexpected end of expression, expected `]`")
 			return &ast::Expr{} // bad expression
 		}
 		mut autoSized := false
@@ -214,10 +214,10 @@ impl exprBuilder {
 			// Trailing commas are accepted in type parameter
 			// lists but not in array type declarations.
 			// Accept for better error handling but complain.
-			self.pushErr(self.t, "unexpected comma; expecting ]")
+			self.pushErr(self.t, "unexpected `,` in array type, expected `]`")
 			self.next()
 		}
-		self.expect(token::RBRACK, "expected ]")
+		self.expect(token::RBRACK, "expected `]`")
 		mut valueTyp := self.parseType()
 		mut typ := &ast::Expr{
 			Token: lbrack,
@@ -242,9 +242,9 @@ impl exprBuilder {
 	fn parseMapType(mut *self): &ast::Expr {
 		mut t := self.t
 		self.next() // skip map keyword
-		self.expect(token::LBRACK, "expected [")
+		self.expect(token::LBRACK, "expected `[`")
 		mut key := self.parseType()
-		self.expect(token::RBRACK, "expected ]")
+		self.expect(token::RBRACK, "expected `]`")
 		mut value := self.parseType()
 		return &ast::Expr{
 			Token: t,
@@ -270,7 +270,7 @@ impl exprBuilder {
 		} else {
 			arrow = self.t
 			self.next()
-			self.expect(token::CHAN, "expected chan keyword")
+			self.expect(token::CHAN, "expected `chan` keyword")
 			dir = ast::RECV
 		}
 		mut valueTyp := self.parseType()
@@ -318,9 +318,9 @@ impl exprBuilder {
 		| token::EXTERN:
 			t := self.t
 			self.next()
-			if !self.expect(token::PERIOD, "expected period") {
+			if !self.expect(token::PERIOD, "expected `.` after `extern`") {
 				if self.eof() {
-					self.pushErr(t, "unexpected EOF; expected identifier")
+					self.pushErr(t, "unexpected end of expression, expected identifier after `extern.`")
 					return new(ast::Expr) // bad expression
 				}
 				mut name := self.t
@@ -402,7 +402,7 @@ impl exprBuilder {
 			self.next()
 			mut x := self.parseType()
 			mut rparen := self.t
-			self.expect(token::RPAREN, "expected )")
+			self.expect(token::RPAREN, "expected `)`")
 			return &ast::Expr{
 				Token: lparen,
 				End:   rparen,
@@ -420,9 +420,9 @@ impl exprBuilder {
 		mut typ := self.tryIdentOrType()
 		if typ == nil {
 			if self.eof() {
-				self.pushErr(self.lt, "expected type")
+				self.pushErr(self.lt, "expected type, found end of expression")
 			} else {
-				self.pushErr(self.t, "expected type")
+				self.pushErr(self.t, "expected type, found `@`", self.t.Kind)
 			}
 		}
 		return typ
@@ -460,7 +460,7 @@ impl exprBuilder {
 		let mut typ: &ast::Expr
 		self.next()
 		if self.eof() {
-			self.pushErr(lparen, "expected )")
+			self.pushErr(lparen, "expected `)`")
 			return nil
 		}
 		if self.t.ID == token::TYPE {
@@ -470,7 +470,7 @@ impl exprBuilder {
 			typ = self.parseType()
 		}
 		mut rparen := self.t
-		if self.expect(token::RPAREN, "expected )") {
+		if self.expect(token::RPAREN, "expected `)`") {
 			return nil
 		}
 		return &ast::Expr{
@@ -487,12 +487,12 @@ impl exprBuilder {
 		mut lbrack := self.t
 		self.next()
 		if self.eof() {
-			self.pushErr(lbrack, "expected operand")
+			self.pushErr(lbrack, "expected an index or slice expression after `[`")
 			return nil
 		}
 		if self.t.ID == token::RBRACK {
 			// Empty index, slicing or index expressions are not permitted; complain.
-			self.pushErr(lbrack, "expected operand")
+			self.pushErr(lbrack, "expected an expression between `[` and `]`, found empty brackets")
 			self.next()
 			return nil
 		}
@@ -505,7 +505,7 @@ impl exprBuilder {
 			// so even if we see a (named) type we are not going to be in type context.
 			index[0] = self.parse()
 			if self.eof() {
-				self.pushErr(lbrack, "expected ]")
+				self.pushErr(lbrack, "missing closing `]` in index or slice expression")
 			}
 		}
 		mut ncolons := 0
@@ -535,7 +535,7 @@ impl exprBuilder {
 		}
 
 		mut rbrack := self.t
-		if self.expect(token::RBRACK, "expected ]") {
+		if self.expect(token::RBRACK, "expected `]`") {
 			return nil
 		}
 
@@ -587,13 +587,13 @@ impl exprBuilder {
 		let mut list: []&ast::Expr
 		for !self.eof() && self.t.ID != token::RPAREN {
 			list = append(list, self.parse()) // builtins may expect a type: make(some type, ...)
-			if !self.atComma(token::RPAREN, "expected , or )") {
+			if !self.atComma(token::RPAREN, "expected `,` or `)`") {
 				break
 			}
 			self.next()
 		}
 		mut rparen := self.t
-		if self.expect(token::RPAREN, "expected )") {
+		if self.expect(token::RPAREN, "expected `)`") {
 			return nil
 		}
 		return &ast::Expr{
@@ -634,13 +634,13 @@ impl exprBuilder {
 		let mut list: []&ast::Expr
 		for !self.eof() && self.t.ID != token::RBRACE {
 			list = append(list, self.parseElement())
-			if !self.atComma(token::RBRACE, "expected , or }") {
+			if !self.atComma(token::RBRACE, "expected `,` or `}`") {
 				break
 			}
 			self.next()
 		}
 		mut rbrace := self.t
-		if self.expect(token::RBRACE, "expected }") {
+		if self.expect(token::RBRACE, "expected `}`") {
 			return nil
 		}
 		return &ast::Expr{
@@ -726,7 +726,7 @@ impl exprBuilder {
 		// First iteration is separate to detect array-fill expressions.
 		if !self.eof() && self.t.ID != token::RBRACK {
 			list = append(list, self.parse())
-			if !self.atComma(token::RBRACK, "expected , or ]") {
+			if !self.atComma(token::RBRACK, "expected `,` or `]`") {
 				goto Closing
 			}
 			self.next()
@@ -736,7 +736,7 @@ impl exprBuilder {
 				mut t := self.t
 				self.next()
 				mut rbrack := self.t
-				self.expect(token::RBRACK, "expected ]")
+				self.expect(token::RBRACK, "expected `]`")
 				list = append(list, &ast::Expr{
 					Token: t,
 					End:   t,
@@ -757,14 +757,14 @@ impl exprBuilder {
 		// Common iteration.
 		for !self.eof() && self.t.ID != token::RBRACK {
 			list = append(list, self.parse())
-			if !self.atComma(token::RBRACK, "expected , or ]") {
+			if !self.atComma(token::RBRACK, "expected `,` or `]`") {
 				goto Closing
 			}
 			self.next()
 		}
 	Closing:
 		mut rbrack := self.t
-		if self.expect(token::RBRACK, "expected ]") {
+		if self.expect(token::RBRACK, "expected `]`") {
 			return nil
 		}
 		mut typ, isTyp := self.trySliceOrArrayType(lbrack, list)
@@ -795,7 +795,7 @@ impl exprBuilder {
 			x = self.parse()
 		}
 		mut rparen := self.t
-		if self.expect(token::RPAREN, "expected )") {
+		if self.expect(token::RPAREN, "expected `)`") {
 			return nil
 		}
 		if list {
@@ -822,7 +822,7 @@ impl exprBuilder {
 			for {
 				self.next()
 				if self.eof() {
-					self.pushErr(self.lt, "unexpected EOF; expected identifier or |")
+					self.pushErr(self.lt, "unexpected end of expression, expected identifier or `|`")
 					return nil
 				}
 				mut param := new(ast::Param)
@@ -842,7 +842,7 @@ impl exprBuilder {
 				param.Name = self.t.Kind
 				self.next()
 				if self.eof() {
-					self.pushErr(self.lt, "unexpected EOF; expected , or |")
+					self.pushErr(self.lt, "unexpected end of expression, expected `,` or `|`")
 					return nil
 				}
 				f.Params = append(f.Params, param)
@@ -852,7 +852,7 @@ impl exprBuilder {
 				if self.t.ID == token::OR {
 					break
 				}
-				self.pushErr(self.t, "unexpected token; expected , or |")
+				self.pushErr(self.t, "unexpected token `@`, expected `,` or `|`", self.t.Kind)
 				return nil
 			}
 		}
@@ -862,7 +862,7 @@ impl exprBuilder {
 		// Advance to the next token see what we have.
 		self.next()
 		if self.eof() {
-			self.pushErr(self.t, "unexpected EOF; expected function body")
+			self.pushErr(self.t, "unexpected end of expression, expected function body")
 			return nil
 		}
 		if self.t.ID != token::LBRACE {
@@ -902,14 +902,14 @@ impl exprBuilder {
 		mut t := self.t
 		self.next()
 		if self.eof() {
-			self.pushErr(t, "unexpected EOF; expected function type or literal")
+			self.pushErr(t, "unexpected end of expression after `fn`, expected function type or literal")
 			return nil
 		}
 		if self.t.ID == token::OR || self.t.ID == token::LOR {
 			return self.parseShortFuncLit(flags)
 		}
 		if self.t.ID != token::LPAREN {
-			self.pushErr(t, "unexpected token; expected ( or |")
+			self.pushErr(t, "unexpected token `@` after `fn`, expected `(` or `|`", self.t.Kind)
 			return nil
 		}
 		self.i -= 2 // back to previous token of the function keyword to advance properly
@@ -948,7 +948,7 @@ impl exprBuilder {
 		self.next()
 		mut x := self.parse()
 		mut rbrace := self.t
-		if self.expect(token::RBRACE, "expected }") {
+		if self.expect(token::RBRACE, "expected `}`") {
 			return nil
 		}
 		return &ast::Expr{
@@ -1020,7 +1020,7 @@ impl exprBuilder {
 			// Unsafe expression or unsafe function type declaration.
 			self.next()
 			if self.eof() {
-				self.pushErr(t, "expected unsafe scope expression or unsafe function type/literal")
+				self.pushErr(t, "expected `{` (unsafe block expression), `fn` (unsafe function type or literal), or `::` after `unsafe`")
 				return nil
 			}
 			match self.t.ID {
@@ -1042,7 +1042,7 @@ impl exprBuilder {
 				}
 				return f
 			|:
-				self.pushErr(t, "expected unsafe scope expression or unsafe function type/literal")
+				self.pushErr(t, "expected `{` (unsafe block expression), `fn` (unsafe function type or literal), or `::` after `unsafe`")
 			}
 		| token::FN:
 			return self.parseFuncTypeOrLit()
@@ -1056,7 +1056,7 @@ impl exprBuilder {
 			return typ
 		}
 
-		self.pushErr(self.t, "expected operand")
+		self.pushErr(self.t, "expected an operand")
 		self.next()
 		return nil
 	}
@@ -1092,11 +1092,11 @@ impl exprBuilder {
 				// It should be call expression to a fallible function.
 				mut f, isFunc := ast::Unparen(x).Data.(&ast::CallExpr)
 				if !isFunc {
-					self.pushErr(t, "trailing not operator expects a function call")
+					self.pushErr(t, "trailing `!` operator expects a function call")
 					break
 				}
 				if f.Handler == ast::Ignored {
-					self.pushErr(t, "function call already ignores the error")
+					self.pushErr(t, "function call already ignores the error, `!` cannot be applied again")
 					break
 				}
 				f.Handler = ast::Ignored
@@ -1107,11 +1107,11 @@ impl exprBuilder {
 				// It should be call expression to a fallible function.
 				mut f, isFunc := ast::Unparen(x).Data.(&ast::CallExpr)
 				if !isFunc {
-					self.pushErr(t, "trailing question-mark operator expects a function call")
+					self.pushErr(t, "trailing `?` operator expects a function call")
 					break
 				}
 				if f.Handler == ast::Forwarded {
-					self.pushErr(t, "function call already forwards the error")
+					self.pushErr(t, "function call already forwards the error, `?` cannot be applied again")
 					break
 				}
 				f.Handler = ast::Forwarded
@@ -1122,14 +1122,14 @@ impl exprBuilder {
 				// It should be call expression to a fallible function.
 				mut f, isFunc := ast::Unparen(x).Data.(&ast::CallExpr)
 				if !isFunc {
-					self.pushErr(t, "else keyword expects a function call")
+					self.pushErr(t, "`catch` keyword expects a function call")
 					break
 				}
 				if f.Handler != nil {
-					self.pushErr(t, "error is already handled for this call")
+					self.pushErr(t, "error of this call is already handled, `catch` cannot be applied after another error handler")
 				}
 				if self.eof() || self.t.ID != token::LBRACE {
-					self.pushErr(t, "expected {")
+					self.pushErr(t, "expected `{` after `catch`")
 					return nil
 				}
 				mut blockTokens := range(&self.i, token::LBRACE, token::RBRACE, self.l)
@@ -1142,7 +1142,7 @@ impl exprBuilder {
 				mut t := self.t
 				self.next()
 				if self.eof() {
-					self.pushErr(t, "expected selector or type assertion")
+					self.pushErr(t, "expected an identifier (selector) or `(` (type assertion) after `.`")
 					return nil
 				}
 				match self.t.ID {
@@ -1151,7 +1151,7 @@ impl exprBuilder {
 				| token::LPAREN:
 					x = self.parseTypeAssertion(x)
 				|:
-					self.pushErr(self.t, "expected selector or type assertion")
+					self.pushErr(self.t, "expected an identifier (selector) or `(` (type assertion) after `.`")
 					return nil
 				}
 			| token::LBRACK:
@@ -1186,7 +1186,7 @@ impl exprBuilder {
 
 	fn parseUnaryExpr(mut *self): &ast::Expr {
 		if self.eof() {
-			self.pushErr(self.lt, "expected operand")
+			self.pushErr(self.lt, "expected an operand, found end of expression")
 			return nil
 		}
 		match self.t.ID {
@@ -1239,14 +1239,14 @@ impl exprBuilder {
 				for ok && dir == ast::SEND {
 					if typ.Dir == ast::RECV {
 						// error: (<-type) is (<-(<-chan T))
-						self.pushErr(typ.Arrow, "expected chan <-")
+						self.pushErr(typ.Arrow, "expected `chan <-`")
 					}
 					arrow, typ.Arrow = typ.Arrow, arrow
 					dir, typ.Dir = typ.Dir, ast::RECV
 					typ, ok = typ.Value.Data.(&ast::ChanType)
 				}
 				if dir == ast::SEND {
-					self.pushErr(arrow, "expected channel type")
+					self.pushErr(arrow, "expected channel type after `<-`")
 				}
 
 				return x
@@ -1364,7 +1364,7 @@ impl exprBuilder {
 		mut expr := self.parseExprList()
 		if !self.eof() {
 			// All tokens must be consumed.
-			self.pushErr(self.t, "invalid syntax")
+			self.pushErr(self.t, "unexpected token `@` after the end of the expression", self.t.Kind)
 		}
 		return expr
 	}

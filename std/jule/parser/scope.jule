@@ -73,13 +73,13 @@ impl scopeParser {
 			}
 			_, ok := kind.X.Data.(&ast::TupleExpr)
 			if ok {
-				self.pushErr(kind.X.Token, "expected 1 expression")
+				self.pushErr(kind.X.Token, "iteration condition must be a single expression, found a comma-separated list")
 				return nil
 			}
 		}
 
 		if !self.scan.next(&self.stmt) {
-			self.pushErr(it.Token, "invalid syntax")
+			self.pushErr(it.Token, "incomplete iteration: expected a next statement and a body after the condition")
 			return nil
 		}
 
@@ -97,12 +97,12 @@ impl scopeParser {
 		mut i := len(stmtTokens)
 		mut blockTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if blockTokens == nil {
-			self.pushErr(it.Token, "missing iteration body")
+			self.pushErr(it.Token, "missing iteration body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after iteration body", tokens[i].Kind)
 		}
 
 		it.Scope = self.buildScope(blockTokens, tokens[i-1])
@@ -118,7 +118,7 @@ impl scopeParser {
 		}
 		_, ok := x.Data.(&ast::TupleExpr)
 		if ok {
-			self.pushErr(x.Token, "expected 1 expression")
+			self.pushErr(x.Token, "iteration condition must be a single expression, found a comma-separated list")
 			return nil
 		}
 		return &ast::WhileKind{
@@ -143,15 +143,14 @@ impl scopeParser {
 		if key.Token.ID == token::MUT {
 			key.Flags |= ast::F_MUTABLE
 			if len(tokens) == 1 {
-				self.pushErr(key.Token, "invalid syntax")
+				self.pushErr(key.Token, "missing iteration variable name after `mut`")
 			}
 			key.Token = tokens[1]
 		} else if len(tokens) > 1 {
-			self.pushErr(tokens[1], "invalid syntax")
+			self.pushErr(tokens[1], "unexpected token `@` after iteration variable `@`", tokens[1].Kind, tokens[0].Kind)
 		}
 		if key.Token.ID != token::NAME {
-			self.pushErr(key.Token, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(key.Token, "expected identifier as iteration variable name, found `@`", key.Token.Kind)
 			return nil
 		}
 		key.Name = key.Token.Kind
@@ -172,8 +171,7 @@ impl scopeParser {
 			return
 		}
 		if len(keyTokens) > 2 {
-			self.pushErr(rng.InToken, "range variables out of range (ironically)")
-			self.pushSuggestion("most iterations takes (0, 2) variables")
+			self.pushErr(rng.InToken, "too many iteration variables: found @, at most 2 are allowed", len(keyTokens))
 		}
 		mut keys := self.buildRangeKindKeys(keyTokens)
 		rng.A = keys[0]
@@ -186,7 +184,7 @@ impl scopeParser {
 		mut i := 0
 		mut rang := range(&i, token::LPAREN, token::RPAREN, tokens)
 		if i < len(tokens) {
-			self.pushErr(rng.InToken, "invalid syntax")
+			self.pushErr(rng.InToken, "unexpected token `@` after the parenthesized iteration variables", tokens[i].Kind)
 		}
 		self.setupRangeKindKeysPlain(rng, rang)
 	}
@@ -205,7 +203,7 @@ impl scopeParser {
 			InToken: inToken,
 		}
 		if len(exprTokens) == 0 {
-			self.pushErr(rng.InToken, "missing iteration expression")
+			self.pushErr(rng.InToken, "missing expression after `in` in iteration")
 			return rng
 		}
 		rng.X = self.p.buildExpr(exprTokens)
@@ -248,7 +246,7 @@ impl scopeParser {
 		}
 		tokens = tokens[1:] // Skip "iter" keyword.
 		if len(tokens) == 0 {
-			self.pushErr(it.Token, "missing iteration body")
+			self.pushErr(it.Token, "missing iteration body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
@@ -259,12 +257,12 @@ impl scopeParser {
 		mut i := len(exprTokens)
 		mut scopeTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if scopeTokens == nil {
-			self.pushErr(it.Token, "missing iteration body")
+			self.pushErr(it.Token, "missing iteration body, expected `{`")
 			self.scan.stop()
 			return nil
 		}
 		if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after iteration body", tokens[i].Kind)
 		}
 		it.Scope = self.buildScope(scopeTokens, tokens[i-1])
 		return it
@@ -283,12 +281,11 @@ impl scopeParser {
 		}
 		if len(tokens) > 1 {
 			if tokens[1].ID != token::NAME {
-				self.pushErr(tokens[1], "invalid syntax")
-				self.pushSuggestion("give a label identifier because label expected")
+				self.pushErr(tokens[1], "expected label identifier after `break`, found `@`", tokens[1].Kind)
 			} else {
 				brk.Label = tokens[1]
 				if len(tokens) > 2 {
-					self.pushErr(tokens[1], "invalid syntax")
+					self.pushErr(tokens[1], "unexpected token `@` after the label of `break`", tokens[2].Kind)
 				}
 			}
 		}
@@ -301,12 +298,11 @@ impl scopeParser {
 		}
 		if len(tokens) > 1 {
 			if tokens[1].ID != token::NAME {
-				self.pushErr(tokens[1], "invalid syntax")
-				self.pushSuggestion("give a label identifier because label expected")
+				self.pushErr(tokens[1], "expected label identifier after `continue`, found `@`", tokens[1].Kind)
 			} else {
 				cont.Label = tokens[1]
 				if len(tokens) > 2 {
-					self.pushErr(tokens[1], "invalid syntax")
+					self.pushErr(tokens[1], "unexpected token `@` after the label of `continue`", tokens[2].Kind)
 				}
 			}
 		}
@@ -321,13 +317,13 @@ impl scopeParser {
 		mut exprTokens := getBlockExpr(*tokens)
 		mut i := 0
 		if len(exprTokens) == 0 {
-			self.pushErr(model.Token, "missing condition expression of if statement")
+			self.pushErr(model.Token, "missing condition expression in `if` statement")
 		} else {
 			i = len(exprTokens)
 		}
 		mut scopeTokens := range(&i, token::LBRACE, token::RBRACE, *tokens)
 		if scopeTokens == nil {
-			self.pushErr(model.Token, "missing if statement body")
+			self.pushErr(model.Token, "missing body of `if` statement, expected `{`")
 			self.scan.stop()
 			return nil
 		}
@@ -336,7 +332,7 @@ impl scopeParser {
 			if (*tokens)[i].ID == token::ELSE {
 				*tokens = (*tokens)[i:]
 			} else {
-				self.pushErr((*tokens)[i], "invalid syntax")
+				self.pushErr((*tokens)[i], "unexpected token `@` after `if` body, expected `else` or the end of the statement", (*tokens)[i].Kind)
 				*tokens = nil
 			}
 		}
@@ -354,15 +350,15 @@ impl scopeParser {
 		mut scopeTokens := range(&i, token::LBRACE, token::RBRACE, *tokens)
 		if scopeTokens == nil {
 			if i < len(*tokens) {
-				self.pushErr(els.Token, "else statement cannot have expression")
+				self.pushErr(els.Token, "`else` cannot be followed by a condition or expression, use `else if` for a conditional branch")
 			} else {
-				self.pushErr(els.Token, "missing else statement body")
+				self.pushErr(els.Token, "missing body of `else` statement, expected `{`")
 				self.scan.stop()
 			}
 			return nil
 		}
 		if i < len(*tokens) {
-			self.pushErr((*tokens)[i], "invalid syntax")
+			self.pushErr((*tokens)[i], "unexpected token `@` after `else` body", (*tokens)[i].Kind)
 		}
 		els.Scope = self.buildScope(scopeTokens, (*tokens)[i-1])
 		return els
@@ -394,7 +390,7 @@ impl scopeParser {
 		token := tokens[0]
 		tokens = tokens[1:] // Start 1 to skip "spawn" token.
 		if len(tokens) == 0 {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "missing function call after `spawn`")
 			return nil
 		}
 		mut e := self.p.buildExpr(tokens)
@@ -405,7 +401,7 @@ impl scopeParser {
 		| &ast::CallExpr:
 			e.Data.(&ast::CallExpr).Flags |= ast::F_SPAWN
 		|:
-			self.pushErr(token, "co statement must have function call expression")
+			self.pushErr(token, "operand of `spawn` must be a function call expression")
 		}
 		return e
 	}
@@ -415,15 +411,14 @@ impl scopeParser {
 			Token: tokens[0],
 		}
 		if len(tokens) == 1 {
-			self.pushErr(gt.Token, "missing label identifier for goto statement")
+			self.pushErr(gt.Token, "missing label identifier after `goto`")
 			return nil
 		} else if len(tokens) > 2 {
-			self.pushErr(tokens[2], "invalid syntax")
+			self.pushErr(tokens[2], "unexpected token `@` after the label of `goto`", tokens[2].Kind)
 		}
 		mut identToken := tokens[1]
 		if identToken.ID != token::NAME {
-			self.pushErr(identToken, "invalid syntax")
-			self.pushSuggestion("give an identifier because identifier expected")
+			self.pushErr(identToken, "expected identifier as `goto` label, found `@`", identToken.Kind)
 			return gt
 		}
 		gt.Label = identToken
@@ -435,7 +430,7 @@ impl scopeParser {
 			Token: tokens[0],
 		}
 		if len(tokens) > 1 {
-			self.pushErr(tokens[1], "invalid syntax")
+			self.pushErr(tokens[1], "unexpected token `@` after `fall`", tokens[1].Kind)
 		}
 		return fll
 	}
@@ -457,7 +452,7 @@ impl scopeParser {
 			if ok {
 				*exprs = append(*exprs, t)
 				if i < len(tokens) {
-					self.pushErr(tokens[i], "invalid syntax")
+					self.pushErr(tokens[i], "unexpected token `@` after the type in type-match case", tokens[i].Kind)
 				}
 			}
 			return
@@ -490,7 +485,7 @@ impl scopeParser {
 			| tok.ID == token::OR:
 				mut exprTokens := (*tokens)[j:i]
 				if len(exprTokens) == 0 {
-					self.pushErr(tok, "missing case expression for match statement")
+					self.pushErr(tok, "missing case expression before `|` in `match` statement")
 				} else {
 					self.pushCaseExpr(exprTokens, tok, typeMatch, &exprs)
 				}
@@ -502,14 +497,14 @@ impl scopeParser {
 					// If we have expression already for this case,
 					// disallow expressionless case. For default case,
 					// allow this, if case is just completely empty.
-					self.pushErr(tok, "missing case expression for match statement")
+					self.pushErr(tok, "missing case expression after `|` in `match` statement")
 				}
 				self.pushCaseExpr(exprTokens, tok, typeMatch, &exprs)
 				*tokens = (*tokens)[i+1:]
 				return exprs, i-j == 0 || len(exprs) != 0
 			}
 		}
-		self.pushErr((*tokens)[0], "invalid syntax")
+		self.pushErr((*tokens)[0], "expected `:` after the case expressions")
 		*tokens = nil
 		return nil, false
 	}
@@ -556,7 +551,7 @@ impl scopeParser {
 		*tokens = (*tokens)[1:] // Remove case prefix.
 		let mut colon: &token::Token = nil
 		if len(*tokens) == 0 {
-			self.pushErr(c.Token, "invalid syntax")
+			self.pushErr(c.Token, "missing case expression or `:` after `|`")
 			return nil, false
 		}
 		c.X, ok := self.buildCaseExprs(tokens, &colon, typeMatch)
@@ -575,7 +570,7 @@ impl scopeParser {
 		for len(tokens) > 0 {
 			mut tok := tokens[0]
 			if tok.ID != token::OR {
-				self.pushErr(tok, "invalid syntax")
+				self.pushErr(tok, "expected `|` to start a case, found `@`", tok.Kind)
 				break
 			}
 			mut c, isDefault := self.buildCase(&tokens, typeMatch)
@@ -587,7 +582,7 @@ impl scopeParser {
 						Scope: c.Scope,
 					}
 				} else {
-					self.pushErr(tok, "invalid syntax")
+					self.pushErr(tok, "duplicate default case in `match` statement, only one default case is allowed")
 				}
 			} else {
 				defNotLast = defNotLast || def != nil
@@ -596,7 +591,7 @@ impl scopeParser {
 		}
 
 		if defNotLast {
-			self.pushErr(def.Token, "default case of math statement must be the last case")
+			self.pushErr(def.Token, "default case of `match` statement must be the last case")
 		}
 
 		return cases, def
@@ -617,17 +612,17 @@ impl scopeParser {
 		if len(exprTokens) > 0 {
 			m.X = self.p.buildExpr(exprTokens)
 		} else if m.Flags&ast::F_TYPE != 0 {
-			self.pushErr(m.Token, "missing type-match statement expression")
+			self.pushErr(m.Token, "missing expression after `match type`")
 		}
 
 		mut i := len(exprTokens)
 		mut blockToks := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if blockToks == nil {
-			self.pushErr(m.Token, "missing type-match statement body")
+			self.pushErr(m.Token, "missing body of `match` statement, expected `{`")
 			self.scan.stop()
 			return nil
 		} else if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after `match` body", tokens[i].Kind)
 		}
 		m.End = tokens[i-1]
 		m.Cases, m.Default = self.buildCases(blockToks, m.Flags&ast::F_TYPE != 0)
@@ -659,7 +654,7 @@ impl scopeParser {
 			}
 			match {
 			| tok.ID == token::OR:
-				self.pushErr(tok, "missing expression after |")
+				self.pushErr(tok, "unexpected `|` in select case, expected `:` after the case expression")
 				*tokens = nil
 				return nil, nil, nil, false
 			| tok.ID == token::COLON:
@@ -678,7 +673,7 @@ impl scopeParser {
 						| &ast::Var: // Catch inline variables, like; x := <-chan
 							mut v := assignStmt.(&ast::Var)
 							if v.X == nil || v.Op == nil || v.Op.ID != token::DEFINE {
-								self.pushErr(v.Token, "must be single short variable declaration")
+								self.pushErr(v.Token, "invalid variable declaration in select case, expected a short variable declaration like `x := <-ch`")
 								return nil, nil, nil, false
 							}
 							stmt = v
@@ -687,7 +682,7 @@ impl scopeParser {
 						| &ast::Assign: // Catch inline assignments, like; x = <-chan
 							mut assign := assignStmt.(&ast::Assign)
 							if assign.Decl || assign.Op.ID != token::ASSIGN || len(assign.X) != 1 {
-								self.pushErr(assign.Op, "must be single short variable declaration or assignment")
+								self.pushErr(assign.Op, "invalid statement in select case, expected a single short variable declaration (`x := <-ch`) or a single assignment (`x = <-ch`)")
 								return nil, nil, nil, false
 							}
 							stmt = assign
@@ -708,7 +703,7 @@ impl scopeParser {
 				return exprs, stmt, stmtToken, i-j == 0 || len(exprs) != 0
 			}
 		}
-		self.pushErr((*tokens)[0], "expected chan send or chan receive expression")
+		self.pushErr((*tokens)[0], "expected a channel send or receive expression in select case")
 		*tokens = nil
 		return nil, nil, nil, false
 	}
@@ -720,7 +715,7 @@ impl scopeParser {
 		*tokens = (*tokens)[1:] // Remove case prefix.
 		let mut colon: &token::Token = nil
 		if len(*tokens) == 0 {
-			self.pushErr(c.Token, "invalid syntax")
+			self.pushErr(c.Token, "missing select case expression or `:` after `|`")
 			return nil, false
 		}
 		c.X, c.Stmt, c.StmtToken, ok := self.buildSelectCaseExpr(tokens, &colon)
@@ -739,7 +734,7 @@ impl scopeParser {
 		for len(tokens) > 0 {
 			mut tok := tokens[0]
 			if tok.ID != token::OR {
-				self.pushErr(tok, "invalid syntax")
+				self.pushErr(tok, "expected `|` to start a select case, found `@`", tok.Kind)
 				break
 			}
 			mut c, isDefault := self.buildSelectCase(&tokens)
@@ -751,7 +746,7 @@ impl scopeParser {
 						Scope: c.Scope,
 					}
 				} else {
-					self.pushErr(tok, "invalid syntax")
+					self.pushErr(tok, "duplicate default case in `select` statement, only one default case is allowed")
 				}
 			} else {
 				defNotLast = defNotLast || def != nil
@@ -759,7 +754,7 @@ impl scopeParser {
 			}
 		}
 		if defNotLast {
-			self.pushErr(def.Token, "default case of select statement must be the last case")
+			self.pushErr(def.Token, "default case of `select` statement must be the last case")
 		}
 		return cases, def
 	}
@@ -771,11 +766,11 @@ impl scopeParser {
 		mut i := 1 // Start at 1 to skip the "select" keyword.
 		mut blockToks := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if blockToks == nil {
-			self.pushErr(m.Token, "missing select statement body")
+			self.pushErr(m.Token, "missing body of `select` statement, expected `{`")
 			self.scan.stop()
 			return nil
 		} else if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after `select` body", tokens[i].Kind)
 		}
 		m.End = tokens[i-1]
 		m.Cases, m.Default = self.buildSelectCases(blockToks)
@@ -784,7 +779,7 @@ impl scopeParser {
 
 	fn buildThrow(mut *self, mut tokens: []&token::Token, flags: ast::Flag): &ast::Throw {
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "throw statement needs an error expression")
+			self.pushErr(tokens[0], "`throw` statement needs an error expression")
 			self.pushSuggestion("write like; throw myError")
 			return nil
 		}
@@ -806,7 +801,7 @@ impl scopeParser {
 			flags |= ast::F_UNSAFE
 			tokens = tokens[1:]
 			if len(tokens) == 0 {
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "missing block after `unsafe`")
 				return nil
 			}
 			token = tokens[0]
@@ -814,7 +809,7 @@ impl scopeParser {
 				flags |= ast::F_DEFER
 				tokens = tokens[1:]
 				if len(tokens) == 0 {
-					self.pushErr(token, "invalid syntax")
+					self.pushErr(token, "missing block after `defer`")
 					return nil
 				}
 			}
@@ -822,7 +817,7 @@ impl scopeParser {
 			flags |= ast::F_DEFER
 			tokens = tokens[1:]
 			if len(tokens) == 0 {
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "missing block after `defer`")
 				return nil
 			}
 		}
@@ -830,10 +825,10 @@ impl scopeParser {
 		mut i := 0
 		mut scopeTokens := range(&i, token::LBRACE, token::RBRACE, tokens)
 		if scopeTokens == nil {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "expected `{` to start the block")
 			return nil
 		} else if i < len(tokens) {
-			self.pushErr(tokens[i], "invalid syntax")
+			self.pushErr(tokens[i], "unexpected token `@` after the block", tokens[i].Kind)
 		}
 		mut scope := self.buildScope(scopeTokens, tokens[i-1])
 		scope.Flags |= flags
@@ -910,7 +905,7 @@ impl scopeParser {
 				// Probably the following statement is the expression.
 				// We must try to handle next statement as expression.
 				if !self.scan.next(&self.stmt) {
-					self.pushErr(info.setter, "expected expression")
+					self.pushErr(info.setter, "missing expression after assignment operator `@`", info.setter.Kind)
 					break
 				}
 				info.r = self.stmt.tokens
@@ -919,7 +914,7 @@ impl scopeParser {
 			info.r = tokens[i+1:]
 			if token::IsPostfix(info.setter.ID) {
 				if len(info.r) > 0 {
-					self.pushErr(info.r[0], "invalid syntax")
+					self.pushErr(info.r[0], "unexpected token `@` after postfix operator `@`", info.r[0].Kind, info.setter.Kind)
 					info.r = nil
 				}
 			}
@@ -1014,7 +1009,7 @@ impl scopeParser {
 			return nil, false
 		}
 		if len(parts) > 1 && assign.Op.ID != token::ASSIGN {
-			self.pushErr(assign.Op, "assignment operation @ requires single-valued expressions", assign.Op.Kind)
+			self.pushErr(assign.Op, "operator `@` cannot be used with multiple assignment targets, only `=` can", assign.Op.Kind)
 		}
 
 		assign.X = self.buildAssignLs(parts)
@@ -1041,7 +1036,7 @@ impl scopeParser {
 				flags |= ast::F_MUTABLE
 				part = part[1:]
 				if len(part) == 0 {
-					self.pushErr(token, "invalid syntax")
+					self.pushErr(token, "missing variable name after `mut`")
 					return false
 				}
 			}
@@ -1050,13 +1045,13 @@ impl scopeParser {
 				flags |= ast::F_REFERENCE
 				part = part[1:]
 				if len(part) == 0 {
-					self.pushErr(token, "invalid syntax")
+					self.pushErr(token, "missing variable name after `&`")
 					return false
 				}
 			}
 
 			if part[0].ID != token::NAME && part[0].ID != token::LPAREN {
-				self.pushErr(token, "invalid syntax")
+				self.pushErr(token, "expected variable name or `(`, found `@`", part[0].Kind)
 				return false
 			}
 
@@ -1089,14 +1084,14 @@ impl scopeParser {
 		mut i := 0
 		mut rang := range(&i, token::LPAREN, token::RPAREN, tokens)
 		if rang == nil {
-			self.pushErr(token, "invalid syntax")
+			self.pushErr(token, "invalid parenthesized variable list in `let` declaration")
 			return nil, false
 		} else if i+1 < len(tokens) {
 			// Expression is in the same statement,
 			// following the assignment operator.
 			assign.Op = tokens[i]
 			if assign.Op.ID != token::ASSIGN {
-				self.pushErr(assign.Op, "assignment operation @ requires single-valued expressions", assign.Op.Kind)
+				self.pushErr(assign.Op, "operator `@` cannot be used in a `let (...)` declaration, only `=` can", assign.Op.Kind)
 			}
 			i++
 			mut exprTokens := tokens[i:]
@@ -1107,10 +1102,10 @@ impl scopeParser {
 			// We must try to handle next statement as expression.
 			assign.Op = tokens[i]
 			if assign.Op.ID != token::ASSIGN {
-				self.pushErr(assign.Op, "assignment operation @ requires single-valued expressions", assign.Op.Kind)
+				self.pushErr(assign.Op, "operator `@` cannot be used in a `let (...)` declaration, only `=` can", assign.Op.Kind)
 			}
 			if !self.scan.next(&self.stmt) {
-				self.pushErr(assign.Op, "expected expression")
+				self.pushErr(assign.Op, "missing expression after assignment operator `@`", assign.Op.Kind)
 				return nil, false
 			}
 			mut exprTokens := self.stmt.tokens
@@ -1136,7 +1131,7 @@ impl scopeParser {
 
 	fn buildUseExpr(mut *self, mut tokens: []&token::Token): &ast::UseExpr {
 		if len(tokens) == 1 {
-			self.pushErr(tokens[0], "missing use statement expression")
+			self.pushErr(tokens[0], "missing expression after `use`")
 			return nil
 		}
 		mut ue := &ast::UseExpr{
@@ -1149,7 +1144,7 @@ impl scopeParser {
 
 	fn buildConstStmt(mut *self, mut &stmt: *stmt): ast::StmtData {
 		if len(stmt.tokens) == 1 {
-			self.pushErr(stmt.tokens[0], "invalid syntax")
+			self.pushErr(stmt.tokens[0], "missing constant declaration after `const`")
 			return nil
 		}
 		match stmt.tokens[1].ID {
