@@ -196,7 +196,7 @@ impl Scanner {
 				}
 			}
 		}
-		self.pushErr(self.col, "missing block comment close, expected */")
+		self.pushErr(self.col, "block comment not terminated, expected `*/`")
 	}
 
 	// Reads the string of valid identifier characters at self.offset.
@@ -334,9 +334,9 @@ impl Scanner {
 		if e == 'e' || e == 'p' {
 			match {
 			| e == 'e' && prefix != 0 && prefix != '0':
-				self.pushErr(self.col, "{} exponent requires decimal mantissa", self.r)
+				self.pushErr(self.col, "'@' exponent requires a decimal mantissa", self.r)
 			| e == 'p' && prefix != 'x':
-				self.pushErr(self.col, "{} exponent requires hexadecimal mantissa", self.r)
+				self.pushErr(self.col, "'@' exponent requires a hexadecimal mantissa", self.r)
 			}
 			self.next()
 			tok = FLOAT
@@ -361,7 +361,7 @@ impl Scanner {
 
 		lit := unsafe::StringFromBytes(self.buf.GetData()[offs:self.offset])
 		if tok == INT && invalid >= 0 {
-			self.pushErr(invalid, "invalid digit {} in {}", lit[invalid-offs], litname(prefix))
+			self.pushErr(invalid, "invalid digit '@' in @", lit[invalid-offs], litname(prefix))
 		}
 		if digsep&2 != 0 {
 			i := invalidSep(lit)
@@ -403,6 +403,8 @@ impl Scanner {
 			mut msg := "unknown escape sequence"
 			if self.r < 0 {
 				msg = "escape sequence not terminated"
+			} else {
+				msg = "unknown escape sequence `\\" + string(self.r) + "`"
 			}
 			self.pushErr(col, msg)
 			return false
@@ -466,7 +468,7 @@ impl Scanner {
 
 		if valid {
 			if n != 1 {
-				self.pushErr(self.col, "illegal rune literal")
+				self.pushErr(self.col, "rune literal must contain exactly one character")
 			}
 			token.ID = RUNE
 			token.Kind = unsafe::StringFromBytes(self.buf.GetData()[offs:self.offset])
@@ -786,7 +788,7 @@ impl Scanner {
 					// Report an informative error for U+201[CD] quotation
 					// marks, which are easily introduced via copy and paste.
 					if r == '“' || r == '”' {
-						self.pushErr(col, "curly quotation mark @ (use neutral @)", r, '"')
+						self.pushErr(col, "curly quotation mark @, use the neutral quotation mark `\"` instead", r)
 					} else {
 						self.pushErr(col, "illegal character @", conv::QuoteRune(r))
 					}
