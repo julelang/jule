@@ -19,9 +19,9 @@ use "std/strings"
 fn checkTypeForRef(mut s: &sema, mut t: &Type, errorToken: &token::Token) {
 	ptr := t.Ptr()
 	if ptr == nil {
-		s.pushErr(errorToken, "reference variable must be have raw-pointer type")
+		s.pushErr(errorToken, "reference variable must have a raw-pointer type")
 	} else if ptr.IsUnsafe() {
-		s.pushErr(errorToken, "reference variable cannot be have unsafe pointer type")
+		s.pushErr(errorToken, "reference variable cannot have an unsafe pointer (`*unsafe`) type")
 	}
 }
 
@@ -229,7 +229,7 @@ impl typeCompatibilityChecker {
 			return false
 		}
 		if !ref && traitHasReferenceReceiver(trt) {
-			self.pushErr("trait uses a reference receiver parameter method, cannot assign non-reference instance")
+			self.pushErr("trait has a method with a reference receiver (`&self`), a non-reference value cannot be assigned to it")
 			return false
 		}
 		return true
@@ -350,21 +350,21 @@ impl assignTypeChecker {
 			f := self.v.Type.Func()
 			match {
 			| f.IsBuiltin():
-				self.s.pushErr(self.errorToken, "built-in functions cannot be anonymous")
+				self.s.pushErr(self.errorToken, "built-in functions cannot be used as anonymous functions")
 				valid = false
 			| f.Decl.AST.Flags&ast::F_EXTERN != 0:
-				self.s.pushErr(self.errorToken, "external functions cannot be anonymous")
+				self.s.pushErr(self.errorToken, "external functions cannot be used as anonymous functions")
 				valid = false
 			| f.Decl.AST.Flags&ast::F_STATIC == 0 && f.Decl.IsMethod():
-				self.s.pushErr(self.errorToken, "methods cannot be anonymous")
+				self.s.pushErr(self.errorToken, "methods cannot be used as anonymous functions")
 				valid = false
 			| len(f.Decl.AST.Generics) > 0 && len(f.Generics) == 0:
-				self.s.pushErr(self.errorToken, "generic functions cannot be anonymous")
-				self.s.pushSuggestion("instantiate generic function to use it as ananoymous with explicit types")
+				self.s.pushErr(self.errorToken, "generic functions cannot be used as anonymous functions")
+				self.s.pushSuggestion("instantiate the generic function with explicit type arguments to use it as an anonymous function")
 				valid = false
 			}
 		| self.v.Type.Tuple() != nil:
-			self.s.pushErr(self.errorToken, "tuples cannot assign to single define in the same time")
+			self.s.pushErr(self.errorToken, "a tuple value cannot be assigned to a single variable")
 			valid = false
 		}
 		return valid
@@ -416,7 +416,7 @@ impl assignTypeChecker {
 		match {
 		| types::IsCmplx(kind):
 			if !cmplxAssignable(kind, self.v) {
-				self.s.pushErr(self.errorToken, "untyped value @ overflows @",
+				self.s.pushErr(self.errorToken, "untyped value @ overflows type `@`",
 					self.v.Constant.String(), self.dest.String())
 				return true // Return true to avoid more errors.
 			}
@@ -429,7 +429,7 @@ impl assignTypeChecker {
 			return true
 		| types::IsFloat(kind):
 			if !floatAssignable(kind, self.v) {
-				self.s.pushErr(self.errorToken, "untyped value @ overflows @",
+				self.s.pushErr(self.errorToken, "untyped value @ overflows type `@`",
 					self.v.Constant.String(), self.dest.String())
 				return true // Return true to avoid more errors.
 			}
@@ -439,7 +439,7 @@ impl assignTypeChecker {
 			return true
 		| types::IsInt(kind):
 			if !intAssignable(kind, self.v) {
-				self.s.pushErr(self.errorToken, "untyped value @ overflows @",
+				self.s.pushErr(self.errorToken, "untyped value @ overflows type `@`",
 					self.v.Constant.String(), self.dest.String())
 				return true // Return true to avoid more errors.
 			}
@@ -993,14 +993,15 @@ impl fnCallArgChecker {
 			}
 			fall
 		| diff > n:
-			log = "passed more argument than expected to call @"
+			log = "too many arguments in call to `@`: found @, expected @\n       want @"
+		| variadic:
+			log = "not enough arguments in call to `@`: found @, expected at least @\n       want @"
 		|:
-			log = "missing arguments to call @"
+			log = "not enough arguments in call to `@`: found @, expected @\n       want @"
 		}
 		mut err := strings::Builder{}
 		err.Grow(1 << 5)
-		err.WriteString(self.f.Decl.AST.Name)!
-		err.WriteString("\n       want (")!
+		err.WriteByte('(')!
 		for i, p in params {
 			err.WriteString(p.Type.String())!
 			if len(params)-i > 1 {
@@ -1008,7 +1009,7 @@ impl fnCallArgChecker {
 			}
 		}
 		err.WriteByte(')')!
-		self.e.s.pushErr(self.errorToken, log, err.String())
+		self.e.s.pushErr(self.errorToken, log, self.f.Decl.AST.Name, len(self.args), n, err.String())
 		return false
 	}
 
@@ -1027,7 +1028,7 @@ impl fnCallArgChecker {
 				ok = unsafe { dta.annotate() }
 			}
 			if !ok {
-				self.e.s.pushErr(errorToken, "dynamic type annotation failed")
+				self.e.s.pushErr(errorToken, "cannot infer the generic type arguments of this function from the call")
 				self.e.s.pushSuggestion("push generic types explicitly, like; myFunc[Type1, Type2, ...](args)")
 				return false
 			}
@@ -1178,7 +1179,7 @@ impl fnCallArgChecker {
 			// Use variable i because when variadic argument appears iteral will break.
 			// And it will increase variable i for point to following argument.
 			// Therefore, variable i always points to problematic argument.
-			self.e.s.pushErr(self.args[i].Token, "variadic argument cannot be used with plain arguments")
+			self.e.s.pushErr(self.args[i].Token, "a variadic argument cannot be used together with other arguments for the variadic parameter")
 		}
 
 		if model != nil {
@@ -1221,7 +1222,7 @@ impl fnCallArgChecker {
 	fn checkDynamicTypeAnnotation(mut *self): (ok: bool) {
 		for _, g in self.f.Generics {
 			if g == nil {
-				self.e.s.pushErr(self.errorToken, "dynamic type annotation failed")
+				self.e.s.pushErr(self.errorToken, "cannot infer the generic type arguments of this function from the call")
 				self.e.s.pushSuggestion("push generic types explicitly, like; myFunc[Type1, Type2, ...](args)")
 				return false
 			}
@@ -1255,7 +1256,7 @@ fn checkMutRiskOfStructLit(mut s: &sema, m: &StructLitExpr) {
 			continue
 		}
 		if !arg.Expr.IsConst() && !arg.Expr.Mutable && arg.Expr.Type.Mutable() {
-			s.pushErr(arg.Token, "immutable data cannot be assigned to a mutable memory because of type @, which is mutable", arg.Expr.Type.String())
+			s.pushErr(arg.Token, "immutable data of mutable type `@` cannot be assigned to mutable memory", arg.Expr.Type.String())
 		}
 	}
 }
@@ -1321,15 +1322,15 @@ impl structLitChecker {
 				| pair == dpair:
 					break dupLookup
 				| name.Name == dpair.Key.Data.(&ast::NameExpr).Name:
-					self.pushErr(pair.Key.Token, "field @ is already initialized", conv::Quote(name.Name))
+					self.pushErr(pair.Key.Token, "field `@` is initialized more than once in this struct literal", name.Name)
 					return
 				}
 			}
 		}
 
 		if !self.e.s.isAccessibleDefine(f.Decl.AST.Flags&ast::F_PUBLIC != 0, f.Decl.AST.Token) {
-			self.pushErr(pair.Key.Token, "define is private and could not be accessed: "+name.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(pair.Key.Token, "field `@` is private and cannot be accessed from this package", name.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return
 		}
 
@@ -1352,7 +1353,7 @@ impl structLitChecker {
 			if isPair {
 				_, isName := pair.Key.Data.(&ast::NameExpr)
 				if !isName {
-					self.pushErr(pair.Colon, "expected field name")
+					self.pushErr(pair.Colon, "expected a field name before `:` in struct literal")
 					ok = false
 				}
 			}
@@ -1382,14 +1383,14 @@ impl structLitChecker {
 					self.pushErr(expr.Token, "mixture of field:value and value elements in struct literal")
 				}
 				if i >= len(self.s.Fields) {
-					self.pushErr(expr.Token, "expression exceeded field count of type")
+					self.pushErr(expr.Token, "too many values in struct literal, the struct declares only @ field(s)", len(self.s.Fields))
 					continue
 				}
 
 				mut field := self.s.Fields[i]
 
 				if !self.e.s.isAccessibleDefine(field.Decl.AST.Flags&ast::F_PUBLIC != 0, field.Decl.AST.Token) {
-					self.pushErr(self.errorToken, "structure cannot be instantiated because it has both public and private fields")
+					self.pushErr(self.errorToken, "positional struct literal is not allowed, the struct has fields that are not accessible from this package")
 					self.pushSuggestion("use label-expression pairs to instantiate (e.g. Struct{x:foo, y:bar})")
 					return
 				}
@@ -1425,7 +1426,7 @@ impl structLitChecker {
 				idents.WriteString(", ")!
 				idents.WriteString(self.s.Fields[n-diff].Decl.AST.Name)!
 			}
-			self.pushErr(self.errorToken, "missing expression for @",
+			self.pushErr(self.errorToken, "missing values for the remaining fields: @",
 				idents.String()[2:]) /* Remove first separator. */
 		}
 	}
@@ -1545,10 +1546,10 @@ impl rangeChecker {
 	fn checkChan(mut *self) {
 		mut c := self.v.Type.Chan()
 		if !c.Recv {
-			self.sc.s.pushErr(self.rang.InToken, "received from send-only channel")
+			self.sc.s.pushErr(self.rang.InToken, "cannot iterate over a send-only channel")
 		}
 		if self.rang.B != nil && !jule::IsBlank(self.rang.B.Name) {
-			self.sc.s.pushErr(self.rang.B.Token, "iteration for type @ allows only 1 iteration variable", c.String())
+			self.sc.s.pushErr(self.rang.B.Token, "iteration over type `@` allows only one iteration variable", c.String())
 		}
 		if self.rang.A == nil || jule::IsBlank(self.rang.A.Name) {
 			return
@@ -1563,10 +1564,10 @@ impl rangeChecker {
 	fn checkComptime(mut *self) {
 		self.setSizeKey()
 		if self.rang.A != nil && self.rang.A.Flags&ast::F_MUTABLE != 0 {
-			self.sc.s.pushErr(self.rang.A.Token, "variable of comptime iteration cannot be mutable", self.rang.A.Name)
+			self.sc.s.pushErr(self.rang.A.Token, "variable `@` of a comptime iteration cannot be mutable", self.rang.A.Name)
 		}
 		if self.rang.B != nil && self.rang.B.Flags&ast::F_MUTABLE != 0 {
-			self.sc.s.pushErr(self.rang.B.Token, "variable of comptime iteration cannot be mutable", self.rang.B.Name)
+			self.sc.s.pushErr(self.rang.B.Token, "variable `@` of a comptime iteration cannot be mutable", self.rang.B.Name)
 		}
 		if self.rang.B == nil || jule::IsBlank(self.rang.B.Name) {
 			return
@@ -1738,7 +1739,7 @@ impl retTypeChecker {
 			// which is might be confusing.
 			if ac.check() {
 				if self.mutable && !v.Mutable && typMutable {
-					self.sc.s.pushErr(expr.Token, "return expressions should be mutable")
+					self.sc.s.pushErr(expr.Token, "immutable data cannot be returned as a mutable return value")
 				}
 			}
 		}

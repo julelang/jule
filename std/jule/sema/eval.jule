@@ -436,8 +436,8 @@ impl eval {
 
 	fn evalEnum(mut *self, mut enm: &Enum, errorToken: &token::Token): &Value {
 		if !self.s.isAccessibleDefine(enm.AST.Flags&ast::F_PUBLIC != 0, enm.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+enm.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", enm.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 		return self._evalEnum(enm.getType())
@@ -452,8 +452,8 @@ impl eval {
 
 	fn evalTypeEnum(mut *self, mut enm: &TypeEnum, errorToken: &token::Token): &Value {
 		if !self.s.isAccessibleDefine(enm.AST.Flags&ast::F_PUBLIC != 0, enm.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+enm.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", enm.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 		return self._evalTypeEnum(enm.getType())
@@ -470,8 +470,8 @@ impl eval {
 
 	fn evalStruct(mut *self, mut s: &Struct, mut errorToken: &token::Token): &Value {
 		if !self.s.isAccessibleDefine(s.AST.Flags&ast::F_PUBLIC != 0, s.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+s.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", s.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 
@@ -543,8 +543,8 @@ impl eval {
 
 	fn evalFunc(mut *self, mut f: &Func, errorToken: &token::Token): &Value {
 		if !self.s.isAccessibleDefine(f.AST.Flags&ast::F_PUBLIC != 0, f.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+f.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", f.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 
@@ -557,8 +557,8 @@ impl eval {
 		// If this variable is available, it should be defined in the scope.
 		// Then, it is accessible.
 		if v.Scope == nil && !self.s.isAccessibleDefine(v.AST.Flags&ast::F_PUBLIC != 0, v.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+v.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", v.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 
@@ -659,8 +659,8 @@ impl eval {
 
 	fn evalTypeAlias(mut *self, mut ta: &TypeAlias, errorToken: &token::Token): &Value {
 		if !self.s.isAccessibleDefine(ta.AST.Flags&ast::F_PUBLIC != 0, ta.AST.Token) {
-			self.pushErr(errorToken, "define is private and could not be accessed: "+ta.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(errorToken, "`@` is private and cannot be accessed from this package", ta.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 			return nil
 		}
 
@@ -767,7 +767,7 @@ impl eval {
 
 	fn evalVariadic(mut &self, mut v: &ast::VariadicExpr): &Value {
 		if v.X == nil {
-			self.pushErr(v.Token, "invalid expression")
+			self.pushErr(v.Token, "missing operand for the variadic expression (`...`)")
 			return nil
 		}
 
@@ -780,7 +780,7 @@ impl eval {
 			return nil
 		}
 		if !val.Type.Variadicable() {
-			self.pushErr(v.Token, "type @ is not variadicable", val.Type.String())
+			self.pushErr(v.Token, "type `@` cannot be used as a variadic argument", val.Type.String())
 			return nil
 		}
 		makeVariadic(&val.Type, val.Type.Slice().Value)
@@ -1007,7 +1007,7 @@ impl eval {
 		if index.IsConst() {
 			idx := index.Constant.AsF64()
 			if idx >= f64(arr.N) {
-				self.pushErr(i.Index.Token, "index @ overflows limits of the array type with length @",
+				self.pushErr(i.Index.Token, "index @ is out of range for the array type with length @",
 					conv::FormatUint(index.Constant.AsU64(), 10), conv::Itoa(arr.N))
 			}
 		}
@@ -1059,7 +1059,7 @@ impl eval {
 			idx := index.Constant.AsI64()
 			s := v.Constant.ReadString()
 			if idx >= i64(len(s)) {
-				self.pushErr(i.Index.Token, "index @ overflows limits of the string type with length @",
+				self.pushErr(i.Index.Token, "index @ is out of range for the string type with length @",
 					conv::FormatInt(idx, 10), conv::Itoa(len(s)))
 			} else {
 				v.Constant.SetU64(u64(s[idx]))
@@ -1078,7 +1078,7 @@ impl eval {
 		}
 		if !index.IsConst() {
 			*v = nil
-			self.pushErr(i.Index.Token, "expression must be constant")
+			self.pushErr(i.Index.Token, "index must be a constant expression")
 			return
 		}
 		// guaranteed: index >= 0
@@ -1086,7 +1086,7 @@ impl eval {
 		mut ci := (*v).Type.comptimeRange()
 		if idx >= i64(ci.kind.len()) {
 			*v = nil
-			self.pushErr(i.Index.Token, "index @ overflows limits of the comptime range type with length @",
+			self.pushErr(i.Index.Token, "index @ is out of range for the comptime range type with length @",
 				conv::FormatInt(idx, 10), conv::Itoa(ci.kind.len()))
 			return
 		}
@@ -1118,7 +1118,7 @@ impl eval {
 			self.comptimeRange(v, index, i)
 			return
 		}
-		self.pushErr(i.Token, "cannot index type @", (*v).Type.String())
+		self.pushErr(i.Token, "cannot index type `@`", (*v).Type.String())
 	}
 
 	fn pushGenericsFromData(mut &self, mut &generics: *[]&InsGeneric, mut indx: &ast::IndexExpr): (ok: bool) {
@@ -1150,7 +1150,7 @@ impl eval {
 	fn evalIdentDeclFromIndex(mut &self, mut &v: *&Value, mut i: &ast::IndexExpr) {
 		mut s := (*v).Type.Struct()
 		if s == nil {
-			self.pushErr(i.X.Token, "type @ does not supports generics", (*v).Type.String())
+			self.pushErr(i.X.Token, "type `@` does not support generics", (*v).Type.String())
 			*v = nil
 			return
 		}
@@ -1492,7 +1492,7 @@ impl eval {
 		mut tr := v.Type.Trait()
 		if tr == nil {
 			if !preStrict {
-				self.pushErr(errorToken, "type @ not supports type assertion to type @", v.Type.String(), t.String())
+				self.pushErr(errorToken, "type `@` does not support type assertion to type `@`", v.Type.String(), t.String())
 			}
 			return false
 		}
@@ -1504,7 +1504,7 @@ impl eval {
 		if !s.Decl.IsImplements(tr) {
 			// Log error but do not return false.
 			// We know type is trait, casting is not possible.
-			self.pushErr(errorToken, "type @ not supports type assertion to type @", v.Type.String(), t.String())
+			self.pushErr(errorToken, "type `@` does not support type assertion to type `@`", v.Type.String(), t.String())
 		}
 		return true
 	}
@@ -1802,7 +1802,7 @@ impl eval {
 
 	fn evalCastByTypeNData(mut *self, mut t: &Type, mut v: &Value, mut errorToken: &token::Token): &Value {
 		if v != nil && v.Decl {
-			self.pushErr(errorToken, "invalid expression")
+			self.pushErr(errorToken, "invalid expression, a type name cannot be used as a value")
 			return nil
 		}
 
@@ -2097,14 +2097,14 @@ impl eval {
 			self.pushErr(fc.Token, "value is missing to cast type @", (*v).Type.String())
 			self.pushSuggestion("cast like; Type(value)")
 		} else if len(fc.Args) > 1 {
-			self.pushErr(fc.Args[1].Token, "passed more value to cast than expected")
+			self.pushErr(fc.Args[1].Token, "too many values to cast, expected exactly one")
 			self.pushSuggestion("cast like; Type(value)")
 		} else if fc.Flags&ast::F_SPAWN != 0 {
-			self.pushErr(fc.Token, "thread call is undefined for casting expressions")
+			self.pushErr(fc.Token, "casting expressions cannot be called with `spawn`")
 			*v = nil
 			return
 		} else if fc.Handler != nil {
-			self.pushErr(fc.Token, "error handler scope is undefined for casting expressions")
+			self.pushErr(fc.Token, "casting expressions cannot have an error handler")
 			*v = nil
 			return
 		}
@@ -2130,7 +2130,7 @@ impl eval {
 		}
 		if !fc.Unhandled() { // Error handled?
 			// Built-in functions are not fallible.
-			self.pushErr(fc.Token, "non-fallible function cannot be handled like fallible functions")
+			self.pushErr(fc.Token, "non-fallible function cannot be handled like a fallible function")
 		}
 		*v = (*v).Type.Func().caller(self, fc, *v)
 		if *v == nil {
@@ -2185,8 +2185,8 @@ impl eval {
 		fcValue.Handler = ch
 
 		if resultNeeded && csc.result != nil {
-			self.pushErr(fc.Token, "fallible function returns an expression, therefore else block should return an expression")
-			self.pushSuggestion("write an use expression end of the scope, like; use value")
+			self.pushErr(fc.Token, "fallible function returns a value, therefore its `catch` block must also produce a value")
+			self.pushSuggestion("end the `catch` block with a `use` expression, like; use value")
 		}
 	}
 
@@ -2325,20 +2325,20 @@ impl eval {
 
 		if f.Decl.AST.Flags&ast::F_FALLIBLE != 0 {
 			if IsSpawn {
-				self.s.pushErr(fc.Token, "spawn calls are not allowed to fallible functions")
+				self.s.pushErr(fc.Token, "fallible functions cannot be called with `spawn`")
 				self.s.pushSuggestion("handle the fallible function in a separate function or anonymous function")
 			}
 			match {
 			| fc.Unhandled():
-				self.pushErr(fc.Token, "fallible functions must be handled")
-				self.pushSuggestion(`use the "!" operator after an calling a fallible function to handle it automatically`)
+				self.pushErr(fc.Token, "the error of a fallible function call must be handled")
+				self.pushSuggestion("use the `!` operator after the call to handle it automatically")
 			| fc.Handler == ast::Ignored:
 				model.Handler = nil
 			| fc.Handler == ast::Forwarded:
 				mut s, (ok) := self.lookup.(&scopeChecker)
 				if ok {
 					if s.isDeferred() {
-						self.s.pushErr(fc.Token, "function call forwards error in a deferred scope")
+						self.s.pushErr(fc.Token, "error forwarding (`?`) cannot be used in a deferred scope")
 					} else {
 						mut root := s.getRoot()
 						if root.owner.Decl.AST.Flags&ast::F_FALLIBLE != 0 {
@@ -2358,14 +2358,14 @@ impl eval {
 						}
 					}
 				}
-				self.s.pushErr(fc.Token, "function call forwards error in non-fallible scope")
-				self.s.pushSuggestion("make the function fallible to forward the error")
+				self.s.pushErr(fc.Token, "error forwarding (`?`) cannot be used in a non-fallible function")
+				self.s.pushSuggestion("make the enclosing function fallible to forward the error")
 			|:
 				// Handled with scope.
 				self.processErrorHandler(f, fc, *v)
 			}
 		} else if !fc.Unhandled() {
-			self.pushErr(fc.Token, "non-fallible functions cannot be handled like fallible functions")
+			self.pushErr(fc.Token, "non-fallible function cannot be handled like a fallible function")
 		}
 
 		if model.IsSpawn {
@@ -2390,7 +2390,7 @@ impl eval {
 		}
 
 		if _func.Type.Func() == nil {
-			self.pushErr(fc.Token, "attempt to call non-function")
+			self.pushErr(fc.Token, "cannot call a value of non-function type `@`", _func.Type.String())
 			return nil
 		}
 
@@ -2401,7 +2401,7 @@ impl eval {
 	fn evalEnumStatic(mut *self, mut enm: &Enum, mut name: &token::Token): &Value {
 		mut item := enm.FindItem(name.Kind)
 		if item == nil {
-			self.pushErr(name, "type @ has no field or method: @", enm.AST.Name, name.Kind)
+			self.pushErr(name, "type `@` has no field or method `@`", enm.AST.Name, name.Kind)
 			return nil
 		}
 		mut v := self.evalVar(item, name)
@@ -2417,8 +2417,8 @@ impl eval {
 		mut method := s.FindMethod(name.Kind, Static)
 		if method != nil {
 			if !self.s.isAccessibleDefine(method.AST.Flags&ast::F_PUBLIC != 0, method.AST.Token) {
-				self.pushErr(name, "define is private and could not be accessed: "+name.Kind)
-				self.pushSuggestion("make it public by starting with a capital letter")
+				self.pushErr(name, "`@` is private and cannot be accessed from this package", name.Kind)
+				self.pushSuggestion("to make it public, start its name with a capital letter")
 			}
 			mut ins := self._evalFunc(s, method)
 			v.Model = &StructStaticIdentExpr{
@@ -2431,7 +2431,7 @@ impl eval {
 			}
 			return v
 		}
-		self.pushErr(name, "type @ has no field or method: @", s.Decl.AST.Name, name.Kind)
+		self.pushErr(name, "type `@` has no field or method `@`", s.Decl.AST.Name, name.Kind)
 		return nil
 	}
 
@@ -2441,7 +2441,7 @@ impl eval {
 		mut name: &token::Token): &Value {
 		mut f := trt.FindMethod(name.Kind)
 		if f == nil {
-			self.pushErr(name, "type @ has no field or method: @", trt.AST.Name, name.Kind)
+			self.pushErr(name, "type `@` has no field or method `@`", trt.AST.Name, name.Kind)
 			return nil
 		}
 		return &Value{
@@ -2492,8 +2492,8 @@ impl eval {
 		mut f := s.FindField(si.Name.Kind)
 		if f != nil {
 			if !self.s.isAccessibleDefine(f.Decl.AST.Flags&ast::F_PUBLIC != 0, f.Decl.AST.Token) {
-				self.pushErr(si.Name, "define is private and could not be accessed: "+f.Decl.AST.Name)
-				self.pushSuggestion("make it public by starting with a capital letter")
+				self.pushErr(si.Name, "`@` is private and cannot be accessed from this package", f.Decl.AST.Name)
+				self.pushSuggestion("to make it public, start its name with a capital letter")
 			}
 			return self.evalStructSelectorField(v, s, si.Name, f), true
 		}
@@ -2544,12 +2544,12 @@ impl eval {
 		const Static = false
 		mut m := s.FindMethod(si.Name.Kind, Static)
 		if m == nil {
-			self.pushErr(si.Name, "type @ has no field or method: @", s.Decl.AST.Name, si.Name.Kind)
+			self.pushErr(si.Name, "type `@` has no field or method `@`", s.Decl.AST.Name, si.Name.Kind)
 			return nil
 		}
 		if !self.s.isAccessibleDefine(m.AST.Flags&ast::F_PUBLIC != 0, m.AST.Token) {
-			self.pushErr(si.Name, "define is private and could not be accessed: "+m.AST.Name)
-			self.pushSuggestion("make it public by starting with a capital letter")
+			self.pushErr(si.Name, "`@` is private and cannot be accessed from this package", m.AST.Name)
+			self.pushSuggestion("to make it public, start its name with a capital letter")
 		}
 
 		return self.evalStructSelectorMethod(v, s, si.Name, m, ref)
@@ -2577,7 +2577,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type int member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `int` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2595,7 +2595,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type uint member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `uint` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2626,7 +2626,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type i8 member: @"+conv::Quote(name.Kind))
+			self.pushErr(name, "type `i8` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2657,7 +2657,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type i16 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `i16` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2688,7 +2688,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type i32 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `i32` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2719,7 +2719,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type i64 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `i64` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2740,7 +2740,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type u8 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `u8` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2761,7 +2761,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type u16 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `u16` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2782,7 +2782,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type u32 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `u32` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2803,7 +2803,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type u64 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `u64` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2844,7 +2844,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type f32 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `f32` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2885,7 +2885,7 @@ impl eval {
 				untyped:  true,
 			}
 		|:
-			self.pushErr(name, "undefined type f64 member: "+conv::Quote(name.Kind))
+			self.pushErr(name, "type `f64` has no member `@`", name.Kind)
 			return nil
 		}
 	}
@@ -2918,7 +2918,7 @@ impl eval {
 		| types::F64:
 			v = self.evalF64TypeStatic(name)
 		|:
-			self.pushErr(name, "undefined type @ member: @", kind, conv::Quote(name.Kind))
+			self.pushErr(name, "type `@` has no member `@`", kind, name.Kind)
 			return nil
 		}
 		if v != nil && t.Kind != t.ActualKind() {
@@ -2939,7 +2939,7 @@ impl eval {
 		| v.Type.Enum() != nil:
 			return self.evalEnumStatic(v.Type.Enum(), si.Name)
 		|:
-			self.pushErr(si.Name, "type @ does not supports selector expressions", v.Type.String())
+			self.pushErr(si.Name, "type `@` does not support selector expressions", v.Type.String())
 			return nil
 		}
 	}
@@ -2947,7 +2947,7 @@ impl eval {
 	fn comptimeObjSelector[ComptimeType](mut *self, mut ct: &ComptimeType, v: &Value, si: &ast::SelectorExpr): &Value {
 		mut cd := ct.subIdent(si.Name.Kind)
 		if cd == nil {
-			self.pushErr(si.Name, "type @ has no field or method: @", v.Type.String(), si.Name.Kind)
+			self.pushErr(si.Name, "type `@` has no field or method `@`", v.Type.String(), si.Name.Kind)
 		}
 		return cd
 	}
@@ -2985,7 +2985,7 @@ impl eval {
 
 	fn evalObjSelector(mut *self, mut v: &Value, mut si: &ast::SelectorExpr): &Value {
 		if jule::IsBlank(si.Name.Kind) {
-			self.pushErr(si.Name, "invalid syntax")
+			self.pushErr(si.Name, "the blank identifier `_` cannot be used as a field or method name")
 			return nil
 		}
 		{
@@ -3028,7 +3028,7 @@ impl eval {
 		if v.Type.Trait() != nil {
 			return self.evalTraitSelector(v, v.Type.Trait(), si.Name)
 		}
-		self.pushErr(si.Name, "type @ does not supports selector expressions", v.Type.String())
+		self.pushErr(si.Name, "type `@` does not support selector expressions", v.Type.String())
 		return nil
 	}
 
@@ -3260,11 +3260,11 @@ impl eval {
 		}
 		mut ch := l.Type.Chan()
 		if ch == nil {
-			self.s.pushErr(chs.Chan.Token, "send expression on non-channel type")
+			self.s.pushErr(chs.Chan.Token, "cannot send to a value of non-channel type")
 			return nil
 		}
 		if !ch.Send {
-			self.s.pushErr(chs.Chan.Token, "send expression on receive-only channel")
+			self.s.pushErr(chs.Chan.Token, "cannot send to a receive-only channel")
 		}
 		mut prefix := self.prefix
 		mut mutable := self.target.mutable
@@ -3323,7 +3323,7 @@ impl eval {
 		}
 		mut errorToken := tae.X.Token
 		if v != nil && v.Decl {
-			self.pushErr(errorToken, "invalid expression")
+			self.pushErr(errorToken, "invalid expression, a type name cannot be used as a value")
 			return nil
 		}
 		if v.Type.Prim() != nil && v.Type.Prim().IsAny() {
@@ -3335,7 +3335,7 @@ impl eval {
 			n := len(self.s.meta.errors)
 			if !self.s.checkTypeCompatibility(v.Type, t, errorToken, typeCompDefault) {
 				self.s.meta.errors = self.s.meta.errors[:n] // Remove logged errors by checkTypeCompatibility.
-				self.pushErr(errorToken, "type @ not supports type assertion to type @", v.Type.String(), t.String())
+				self.pushErr(errorToken, "type `@` does not support type assertion to type `@`", v.Type.String(), t.String())
 				return nil
 			}
 		} else if v.Type.Trait() != nil {
@@ -3346,14 +3346,14 @@ impl eval {
 				}
 			}
 			if ts == nil {
-				self.pushErr(errorToken, "type @ not supports type assertion to type @", v.Type.String(), t.String())
+				self.pushErr(errorToken, "type `@` does not support type assertion to type `@`", v.Type.String(), t.String())
 				return nil
 			} else {
 				const PreStrict = false
 				self.castStruct(t, ts, v, errorToken, PreStrict)
 			}
 		} else {
-			self.pushErr(errorToken, "type @ not supports type assertion", v.Type.String())
+			self.pushErr(errorToken, "type `@` does not support type assertion", v.Type.String())
 			return nil
 		}
 		mut r := new(Value)
@@ -3458,7 +3458,7 @@ impl eval {
 			// Check special cases for functions.
 			mut f := v.Type.Func()
 			if f.IsBuiltin() {
-				self.s.pushErr(expr.Token, "built-in functions must be invoked")
+				self.s.pushErr(expr.Token, "a built-in function must be called, it cannot be used as a value")
 				break
 			}
 			required := len(f.Decl.AST.Generics)
@@ -3467,11 +3467,11 @@ impl eval {
 				return nil
 			}
 			if flags&(evalFuture|evalCasting) == 0 && f.Decl.AST.Flags&ast::F_STATIC == 0 && f.Decl.IsMethod() {
-				self.s.pushErr(expr.Token, "methods must be invoked")
+				self.s.pushErr(expr.Token, "a method must be called, it cannot be used as a value")
 			} else if findDirective(f.Decl.AST.Directives, directive::Export) != nil {
-				self.s.pushErr(expr.Token, "define @ is exported for backend and cannot used as anonymous", conv::Quote(f.Decl.AST.Name))
+				self.s.pushErr(expr.Token, "function `@` is exported for the backend and cannot be used as an anonymous function", f.Decl.AST.Name)
 			} else if flags&evalFuture == 0 && f.Decl.Flags&F_READY != 0 {
-				self.s.pushErr(expr.Token, "define @ is declared as `#ready` and cannot used outside of a `future` call", conv::Quote(f.Decl.AST.Name))
+				self.s.pushErr(expr.Token, "function `@` is declared as `#ready` and cannot be used outside of a `future` call", f.Decl.AST.Name)
 			} else {
 				// Mark function `AS_ANON` only if expression is evaluated
 				// not for a built-in `future` call or not evaluated for casting.
@@ -3525,7 +3525,7 @@ impl eval {
 		| v == nil:
 			return nil
 		| v.Decl:
-			self.pushErr(expr.Token, "invalid expression")
+			self.pushErr(expr.Token, "invalid expression, a type name cannot be used as a value")
 			self.pushSuggestion("expected value, found type declaration")
 			return nil
 		|:
@@ -3542,7 +3542,7 @@ impl eval {
 		| v == nil:
 			return nil
 		| v.Decl:
-			self.pushErr(expr.Token, "invalid expression")
+			self.pushErr(expr.Token, "invalid expression, a type name cannot be used as a value")
 			self.pushSuggestion("expected value, found type declaration")
 			return nil
 		|:
@@ -3673,8 +3673,8 @@ impl unaryEval {
 				panic("sema: unimplemented constant type for unaryEval.minus, this panic call should be unreachable")
 			}
 			if self.v.Constant.IsInt() && self.v.Constant.ReadInt().BitLen() > bitLimit {
-				self.e.pushErr(self.u.Op, "computation result is overflows compiler limits")
-				self.e.pushSuggestion("your big-integer is too big and reached to safety limit of compiler, try to compute at runtime")
+				self.e.pushErr(self.u.Op, "computation result exceeds the limits of the compiler")
+				self.e.pushSuggestion("the integer is too large for the safety limit of the compiler, compute it at runtime instead")
 				self.v.Decl = true // Do not log error.
 				return
 			}
@@ -3826,8 +3826,8 @@ impl unaryEval {
 				}
 			}
 			if self.v.Constant.IsInt() && self.v.Constant.ReadInt().BitLen() > bitLimit {
-				self.e.pushErr(self.u.Op, "computation result is overflows compiler limits")
-				self.e.pushSuggestion("your big-integer is too big and reached to safety limit of compiler, try to compute at runtime")
+				self.e.pushErr(self.u.Op, "computation result exceeds the limits of the compiler")
+				self.e.pushSuggestion("the integer is too large for the safety limit of the compiler, compute it at runtime instead")
 				self.v.Decl = true // Do not log error.
 				return
 			}
@@ -3953,11 +3953,11 @@ impl unaryEval {
 		mut ch := v.Type.Chan()
 		if ch == nil {
 			// Expression type is not channel.
-			self.e.pushErr(self.u.X.Token, "receive expression on non-channel type")
+			self.e.pushErr(self.u.X.Token, "cannot receive from a value of non-channel type")
 			return nil
 		}
 		if !ch.Recv {
-			self.e.pushErr(self.u.X.Token, "receive expression on send-only channel")
+			self.e.pushErr(self.u.X.Token, "cannot receive from a send-only channel")
 		}
 		v.Model = &ChanRecv{
 			Token: self.u.X.Token,
@@ -3977,7 +3977,7 @@ impl unaryEval {
 			self.v.Type = &Type{Kind: tc.buildSptrFromType(self.v.Type)}
 			self.v.Model = self.v.Type
 		|:
-			self.e.pushErr(self.u.Op, "unary operator @ not defined for type @", self.u.Op.Kind, self.v.Type.String())
+			self.e.pushErr(self.u.Op, "unary operator `@` is not defined for type `@`", self.u.Op.Kind, self.v.Type.String())
 			self.v = nil
 			return
 		}
@@ -4037,7 +4037,7 @@ impl unaryEval {
 
 		match {
 		| self.v == nil:
-			self.e.pushErr(self.u.Op, "unary operator @ not defined for type @", self.u.Op.Kind, kind.String())
+			self.e.pushErr(self.u.Op, "unary operator `@` is not defined for type `@`", self.u.Op.Kind, kind.String())
 			return nil
 		| self.v.Decl:
 			self.v = nil
@@ -4094,7 +4094,7 @@ impl binaryEval {
 	fn evalComptimeTypeInfo(mut *self): &Value {
 		mut r := self.r.Type.comptimeTypeInfo()
 		if r == nil {
-			self.e.pushErr(self.op, "mismatched types: @ and @", "comptimeTypeInfo", self.r.Type.String())
+			self.e.pushErr(self.op, "mismatched types: `@` and `@` for operator `@`", "comptimeTypeInfo", self.r.Type.String(), self.op.Kind)
 			return nil
 		}
 		mut l := self.l.Type.comptimeTypeInfo()
@@ -4116,14 +4116,14 @@ impl binaryEval {
 				Model:    constant,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
 
 	fn evalNil(mut *self): &Value {
 		if !self.r.Type.NilCompatible() {
-			self.e.pushErr(self.op, "mismatched types: @ and @", "nil", self.r.Type.String())
+			self.e.pushErr(self.op, "mismatched types: `@` and `@` for operator `@`", "nil", self.r.Type.String(), self.op.Kind)
 			return nil
 		}
 
@@ -4135,7 +4135,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type nil", self.op.Kind)
+			self.e.pushErr(self.op, "operator `@` is not defined for type `nil`", self.op.Kind)
 			return nil
 		}
 	}
@@ -4157,7 +4157,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4175,7 +4175,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4193,7 +4193,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4211,7 +4211,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4228,7 +4228,7 @@ impl binaryEval {
 					Type:    primBool,
 				}
 			|:
-				self.e.pushErr(self.op, "operator @ is not defined for reference type @", self.op.Kind, self.l.Type.String())
+				self.e.pushErr(self.op, "operator `@` is not defined for reference type `@`", self.op.Kind, self.l.Type.String())
 				self.e.pushSuggestion("try dereference the reference pointer like: *x")
 				return nil
 			}
@@ -4254,15 +4254,15 @@ impl binaryEval {
 				self.l, self.r = self.r, self.l
 			}
 			if self.l.Type.Ptr().IsUnsafe() {
-				self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+				self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			}
 			if !isPtrArithmeticCompatible(self.l, self.r) {
-				self.e.pushErr(self.op, "type @ does not supports pointer arithmetic", self.r.Type.String())
+				self.e.pushErr(self.op, "type `@` does not support pointer arithmetic", self.r.Type.String())
 				return nil
 			}
 			return self.l
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4292,7 +4292,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4309,7 +4309,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4327,7 +4327,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4342,7 +4342,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4359,7 +4359,7 @@ impl binaryEval {
 		| token::LOR:
 			return self.l
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4383,7 +4383,7 @@ impl binaryEval {
 				Type:    primBool,
 			}
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4436,7 +4436,7 @@ impl binaryEval {
 	fn checkModData(mut *self, mut v: &Value) {
 		if !v.IsConst() {
 			if v.Type.Prim() == nil || !types::IsInt(v.Type.Prim().Kind) {
-				self.e.pushErr(self.op, "modulo operator must be used with integer type")
+				self.e.pushErr(self.op, "operator `%` is only defined for integer types")
 			}
 			return
 		}
@@ -4446,7 +4446,7 @@ impl binaryEval {
 		| unsigAssignable(types::U64, v):
 			v.Constant.SetU64(v.Constant.AsU64())
 		|:
-			self.e.pushErr(self.op, "modulo operator must be used with integer type")
+			self.e.pushErr(self.op, "operator `%` is only defined for integer types")
 		}
 	}
 
@@ -4526,12 +4526,12 @@ impl binaryEval {
 	fn shift(mut *self): &Value {
 		lk := self.l.Type.Prim()
 		if lk == nil {
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 		rk := self.r.Type.Prim()
 		if rk == nil {
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.r.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.r.Type.String())
 			return nil
 		}
 		// primitive guaranteed
@@ -4545,7 +4545,7 @@ impl binaryEval {
 		if !types::IsInt(lk.Kind) {
 			// should be floating-point
 			if !self.l.IsConst() || !self.l.untyped {
-				self.e.pushErr(self.op, "mismatched types: @ and @", self.l.Type.String(), self.r.Type.String())
+				self.e.pushErr(self.op, "operator `@` requires integer operands, found `@` and `@`", self.op.Kind, self.l.Type.String(), self.r.Type.String())
 				return nil
 			} else if intAssignable(types::I64, self.l) {
 				self.l.Constant.SetI64(self.l.Constant.AsI64())
@@ -4558,7 +4558,7 @@ impl binaryEval {
 		if !types::IsInt(rk.Kind) {
 			// should be floating-point
 			if !self.r.IsConst() || !self.l.untyped {
-				self.e.pushErr(self.op, "mismatched types: @ and @", self.l.Type.String(), self.r.Type.String())
+				self.e.pushErr(self.op, "operator `@` requires integer operands, found `@` and `@`", self.op.Kind, self.l.Type.String(), self.r.Type.String())
 				return nil
 			} else if intAssignable(types::I64, self.r) {
 				self.r.Constant.SetI64(self.r.Constant.AsI64())
@@ -4574,7 +4574,7 @@ impl binaryEval {
 			if self.r.untyped {
 				self.e.s.pushCompatibilityError(primUint, self.r, self.rt)
 			} else {
-				self.e.pushErr(self.rt, "shift value must be unsigned integer")
+				self.e.pushErr(self.rt, "shift amount must be an unsigned integer")
 			}
 			return nil
 		}
@@ -4627,7 +4627,7 @@ impl binaryEval {
 			self.setTypeToGreater()
 			return self.l
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for floating-point types", self.op.Kind)
+			self.e.pushErr(self.op, "operator `@` is not defined for floating-point types", self.op.Kind)
 			return nil
 		}
 	}
@@ -4659,7 +4659,7 @@ impl binaryEval {
 			panic("sema: binary shifting operator handling failed")
 		| token::REM:
 			if !types::IsInt(self.r.Type.Prim().Kind) {
-				self.e.pushErr(self.op, "mismatched types: @ and @", self.l.Type.String(), self.r.Type.String())
+				self.e.pushErr(self.op, "operator `@` requires integer operands, found `@` and `@`", self.op.Kind, self.l.Type.String(), self.r.Type.String())
 				return nil
 			}
 			self.mod()
@@ -4671,7 +4671,7 @@ impl binaryEval {
 			self.setTypeToGreater()
 			return self.l
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for floating-point types", self.op.Kind)
+			self.e.pushErr(self.op, "operator `@` is not defined for floating-point types", self.op.Kind)
 			return nil
 		}
 	}
@@ -4713,7 +4713,7 @@ impl binaryEval {
 			self.setTypeToGreater()
 			return self.l
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for integer types", self.op.Kind)
+			self.e.pushErr(self.op, "operator `@` is not defined for integer types", self.op.Kind)
 			return nil
 		}
 	}
@@ -4729,7 +4729,7 @@ impl binaryEval {
 
 		rp := self.r.Type.Prim()
 		if rp == nil {
-			self.e.pushErr(self.op, "mismatched types: @ and @", prim.String(), self.r.Type.String())
+			self.e.pushErr(self.op, "mismatched types: `@` and `@` for operator `@`", prim.String(), self.r.Type.String(), self.op.Kind)
 			return nil
 		}
 
@@ -4784,7 +4784,7 @@ impl binaryEval {
 
 		match {
 		| self.l.Type.Void():
-			self.e.pushErr(self.op, "operator @ is not defined for type void", self.op.Kind)
+			self.e.pushErr(self.op, "operator `@` is not defined for type `void`", self.op.Kind)
 			return nil
 		| self.r.Type.comptimeTypeInfo() != nil:
 			self.l, self.r = self.r, self.l
@@ -4838,7 +4838,7 @@ impl binaryEval {
 		| self.l.Type.Struct() != nil:
 			return self.evalStruct()
 		|:
-			self.e.pushErr(self.op, "operator @ is not defined for type @", self.op.Kind, self.l.Type.String())
+			self.e.pushErr(self.op, "operator `@` is not defined for type `@`", self.op.Kind, self.l.Type.String())
 			return nil
 		}
 	}
@@ -4891,8 +4891,8 @@ impl binaryEval {
 				// increase the magnitude beyond the left operand's bit length.
 			}
 			if mayExceed {
-				self.e.pushErr(self.op, "computation result is overflows compiler limits")
-				self.e.pushSuggestion("your big-integer is too big and reached to safety limit of compiler, try to compute at runtime")
+				self.e.pushErr(self.op, "computation result exceeds the limits of the compiler")
+				self.e.pushSuggestion("the integer is too large for the safety limit of the compiler, compute it at runtime instead")
 				*v = nil
 				return
 			}
@@ -4933,7 +4933,7 @@ impl binaryEval {
 		| token::REM:
 			ok := self.l.Constant.REM(*self.r.Constant)
 			if !ok && self.r.Constant.AsF64() == 0 {
-				self.e.pushErr(self.op, "divide (modulo) by zero")
+				self.e.pushErr(self.op, "modulo by zero")
 			}
 			(*v).Constant = self.l.Constant
 		| token::OR:
@@ -4959,8 +4959,8 @@ impl binaryEval {
 			// and return nil value.
 			i := (*v).Constant.ReadInt()
 			if i.BitLen() > bitLimit {
-				self.e.pushErr(self.op, "computation result is overflows compiler limits")
-				self.e.pushSuggestion("your big-integer is too big and reached to safety limit of compiler, try to compute at runtime")
+				self.e.pushErr(self.op, "computation result exceeds the limits of the compiler")
+				self.e.pushSuggestion("the integer is too large for the safety limit of the compiler, compute it at runtime instead")
 				*v = nil
 				return
 			}
@@ -5042,7 +5042,7 @@ impl binaryEval {
 	fn checkValue(mut *self, mut v: &Value, token: &token::Token) {
 		f := v.Type.Func()
 		if f != nil && f.Decl != nil && f.Decl.IsMethod() {
-			self.e.pushErr(token, "methods cannot be used in binary expression")
+			self.e.pushErr(token, "methods cannot be used as operands of a binary expression")
 		}
 	}
 
@@ -5107,8 +5107,8 @@ impl binaryEval {
 
 	fn eval(mut *self, mut op: &ast::BinaryExpr): &Value {
 		if op.Op.ID == token::ASSIGN {
-			self.e.pushErr(op.Op, "assignments are not available for expressions")
-			self.e.pushSuggestion("use clear imperative approach, comes relevant assignment statement before the expression")
+			self.e.pushErr(op.Op, "an assignment cannot be used as an expression")
+			self.e.pushSuggestion("write the assignment as a separate statement before the expression")
 			return nil
 		}
 
@@ -5413,7 +5413,7 @@ fn castConstByType(mut s: &sema, token: &token::Token, mut t: &Type, mut v: &Val
 	| types::IsSigInt(kind):
 		if v.untyped && !sigAssignable(kind, v) {
 			if token != nil {
-				s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), t.String())
+				s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), t.String())
 			}
 			return false
 		}
@@ -5433,7 +5433,7 @@ fn castConstByType(mut s: &sema, token: &token::Token, mut t: &Type, mut v: &Val
 	| types::IsUnsigInt(kind):
 		if v.untyped && !unsigAssignable(kind, v) {
 			if token != nil {
-				s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), t.String())
+				s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), t.String())
 			}
 			return false
 		}
@@ -5453,7 +5453,7 @@ fn castConstByType(mut s: &sema, token: &token::Token, mut t: &Type, mut v: &Val
 	| types::IsFloat(kind):
 		if v.untyped && !floatAssignable(kind, v) {
 			if token != nil {
-				s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), t.String())
+				s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), t.String())
 			}
 			return false
 		}
@@ -5469,7 +5469,7 @@ fn castConstByType(mut s: &sema, token: &token::Token, mut t: &Type, mut v: &Val
 	| types::IsCmplx(kind):
 		if v.untyped && !cmplxAssignable(kind, v) {
 			if token != nil {
-				s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), t.String())
+				s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), t.String())
 			}
 			return false
 		}
@@ -5569,7 +5569,7 @@ fn checkValue(mut v: &Value, mut s: &sema, mut token: &token::Token, flags: int)
 	if flags&evalFallible == 0 {
 		fc, (ok) := v.Model.(&FuncCallExpr)
 		if ok && fc.Func.Decl.AST.Flags&ast::F_FALLIBLE != 0 {
-			s.pushErr(token, "fallible functions must be used alone, not in binary expression or etc.")
+			s.pushErr(token, "a fallible function call must stand alone, it cannot be part of a larger expression")
 			s.pushSuggestion("consider assign result of fallible function to variable and then use it")
 			return false
 		}
@@ -5582,17 +5582,17 @@ fn checkValue(mut v: &Value, mut s: &sema, mut token: &token::Token, flags: int)
 			min := types::MinI(types::RealKindOf(types::Int))
 			if i.IsU64() {
 				if u64(max) < i.U64() {
-					s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), primInt.String())
+					s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), primInt.String())
 					return false
 				}
 			} else if i.IsI64() {
 				x := i.I64()
 				if x < min || max < x {
-					s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), primInt.String())
+					s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), primInt.String())
 					return false
 				}
 			} else {
-				s.pushErr(token, "untyped value @ overflows @", v.Constant.String(), primInt.String())
+				s.pushErr(token, "untyped value @ overflows type `@`", v.Constant.String(), primInt.String())
 				return false
 			}
 		}

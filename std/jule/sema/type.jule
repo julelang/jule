@@ -1529,7 +1529,7 @@ impl typeChecker {
 		| valueTyp == nil:
 			return nil
 		| valueTyp.Array() != nil && valueTyp.Array().Auto:
-			self.pushErr(self.errorToken, "auto-sized arrays are not allowed as value type")
+			self.pushErr(self.errorToken, "auto-sized array type cannot be used as the value type of a smart pointer")
 			return nil
 		}
 		return &Sptr{
@@ -1598,7 +1598,7 @@ impl typeChecker {
 		| valueTyp == nil:
 			return nil
 		| valueTyp.Array() != nil && valueTyp.Array().Auto:
-			self.pushErr(self.errorToken, "auto-sized arrays are not allowed as value type")
+			self.pushErr(self.errorToken, "auto-sized array type cannot be used as the value type of a pointer")
 			return new(Ptr)
 		}
 
@@ -1651,7 +1651,7 @@ impl typeChecker {
 		| valueTyp == nil:
 			return nil
 		| valueTyp.Array() != nil && valueTyp.Array().Auto:
-			self.pushErr(decl.Value.Token, "auto-sized arrays are not allowed as value type")
+			self.pushErr(decl.Value.Token, "auto-sized array type cannot be used as the value type of a pointer")
 			return nil
 		}
 
@@ -1680,10 +1680,10 @@ impl typeChecker {
 			}
 
 			if !size.IsConst() {
-				self.pushErr(decl.Size.Token, "expression must be constant")
+				self.pushErr(decl.Size.Token, "array size must be a constant expression")
 				return nil
 			} else if size.Type.Prim() == nil || !types::IsInt(size.Type.Prim().Kind) {
-				self.pushErr(decl.Size.Token, "array size must be integer")
+				self.pushErr(decl.Size.Token, "array size must be an integer")
 				return nil
 			}
 
@@ -1710,7 +1710,7 @@ impl typeChecker {
 		| valueTyp == nil:
 			return nil
 		| valueTyp.Array() != nil && valueTyp.Array().Auto:
-			self.pushErr(decl.Value.Token, "auto-sized arrays are not allowed as value type")
+			self.pushErr(decl.Value.Token, "auto-sized array type cannot be used as the element type of an array")
 			return nil
 		}
 
@@ -1747,7 +1747,7 @@ impl typeChecker {
 		// so we have a map type (this type, actually), so it is not comparable.
 		if self.cycleErr&cycleErrFail != 0 || !keyTyp.Comparable() {
 			self.cycleErr = cycleErr
-			self.s.pushErr(decl.Key.Token, "type @ does not match constraint of Key: @", keyTyp.String(), constraintComparable)
+			self.s.pushErr(decl.Key.Token, "type `@` does not match the map key constraint: @", keyTyp.String(), constraintComparable)
 			return nil
 		}
 		self.cycleErr = cycleErr
@@ -1758,7 +1758,7 @@ impl typeChecker {
 			return nil
 		}
 		if valueTyp.Enum() != nil {
-			self.pushErr(decl.Value.Token, "enum types are not supported as map-key")
+			self.pushErr(decl.Value.Token, "enum types cannot be used as map key types")
 		}
 
 		self.pushRuntimeImpl("hmap", decl.Key.Token, keyTyp, valueTyp)
@@ -1831,7 +1831,7 @@ impl typeChecker {
 		defer { self.disableTA = disableTA }
 
 		if len(decl.Generics) > 0 {
-			self.pushErr(decl.Token, "genericed functions cannot be anonymous")
+			self.pushErr(decl.Token, "anonymous functions cannot have generic parameters")
 			return nil
 		}
 
@@ -1892,11 +1892,11 @@ impl typeChecker {
 		}
 		mut s := typ.SoftStruct()
 		if self.selection {
-			self.pushErr(indx.X.Token, "generics are not allowed in this scope")
+			self.pushErr(indx.X.Token, "type arguments are not allowed in this scope")
 			return nil, false
 		}
 		if s == nil || s.Source != nil || len(s.Generics) > 0 {
-			self.pushErr(indx.X.Token, "type @ does not supports generics or already instantiated", typ.String())
+			self.pushErr(indx.X.Token, "type `@` is not generic or is already instantiated", typ.String())
 			return nil, false
 		}
 		return self.buildStructInsWithGenerics(s, indx)
@@ -1934,7 +1934,7 @@ impl typeChecker {
 					kind = t
 				}
 			|:
-				self.pushErr(self.errorToken, "invalid type")
+				self.pushErr(self.errorToken, "invalid type, a unary expression can only be a pointer (`*T`) or smart pointer (`&T`) type")
 				return nil
 			}
 		| &ast::SliceType:
@@ -1973,7 +1973,7 @@ impl typeChecker {
 				kind = t
 			}
 		|:
-			self.pushErr(self.errorToken, "invalid type")
+			self.pushErr(self.errorToken, "invalid type, the expression is not a type")
 			return nil
 		}
 		if kind == nil {

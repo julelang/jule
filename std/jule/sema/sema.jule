@@ -557,16 +557,16 @@ impl sema {
 		token: &token::Token): (ok: bool) {
 		match {
 		| required == 0 && given > 0:
-			self.pushErr(token, "type has no generics but instantiated with generics")
+			self.pushErr(token, "declaration has no generic parameters, but type arguments were provided")
 			return false
 		| required > 0 && given == 0:
-			self.pushErr(token, "type has generics but not instantiated with generics")
+			self.pushErr(token, "declaration has generic parameters, but no type arguments were provided")
 			return false
 		| required < given:
-			self.pushErr(token, "passed types to generics more than expected, expected @, passed @", conv::Itoa(required), conv::Itoa(given))
+			self.pushErr(token, "too many type arguments: expected @, found @", conv::Itoa(required), conv::Itoa(given))
 			return false
 		| required > given:
-			self.pushErr(token, "passed types to generics less than expected, expected @, passed @", conv::Itoa(required), conv::Itoa(given))
+			self.pushErr(token, "too few type arguments: expected @, found @", conv::Itoa(required), conv::Itoa(given))
 			return false
 		|:
 			return true
@@ -608,12 +608,12 @@ impl sema {
 		valid := isValidImpAlias(imp.Alias)
 		if valid {
 			if self.isUseAliasDuplication(imp) {
-				self.pushErr(imp.Decl.Path, "duplicated use declaration alias: "+conv::Quote(imp.Alias))
-				self.pushSuggestion("give an alias to use it properly")
+				self.pushErr(imp.Decl.Path, "automatic alias `@` derived from the package path is already used by another use declaration", imp.Alias)
+				self.pushSuggestion(`give the package an explicit alias, like; use alias "path"`)
 			}
 		} else {
-			self.pushErr(imp.Decl.Path, "auto aliasing failing for use declaration")
-			self.pushSuggestion("give an alias to use it properly")
+			self.pushErr(imp.Decl.Path, "cannot derive a valid alias from the package path of this use declaration")
+			self.pushSuggestion(`give the package an explicit alias, like; use alias "path"`)
 		}
 		return valid
 	}
@@ -625,17 +625,17 @@ impl sema {
 
 		if imp.Decl.Alias != nil { // custom alias found
 			if jule::IsBlank(imp.Alias) {
-				self.pushErr(imp.Decl.Token, "blank identifier cannot be used as an identifier for this declaration")
+				self.pushErr(imp.Decl.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 				return false
 			} else if self.isUseAliasDuplication(imp) {
-				self.pushErr(imp.Decl.Alias, "duplicated use declaration alias: "+conv::Quote(imp.Alias))
-				self.pushSuggestion("rename to avoid duplications")
+				self.pushErr(imp.Decl.Alias, "alias `@` is already used by another use declaration", imp.Alias)
+				self.pushSuggestion("use a different alias for this package")
 				return false
 			}
 
 			// Check special cases for the "std/unsafe" package.
 			if imp.LinkPath == "std/unsafe" {
-				self.pushErr(imp.Decl.Alias, `expected plain use declaration for the package (e.g. use "std/unsafe")`)
+				self.pushErr(imp.Decl.Alias, `the "std/unsafe" package cannot be given an alias, use it as plain; use "std/unsafe"`)
 				return false
 			}
 		} else if !isImplicitImport(imp) && !self.checkAutoAlias(imp) {
@@ -877,20 +877,20 @@ impl sema {
 		mut errorToken: &token::Token,
 		mut refers: &ReferenceStack): bool {
 		if v.Decl {
-			self.pushErr(errorToken, "invalid expression")
+			self.pushErr(errorToken, "invalid expression, a type name cannot be used as a value")
 			return false
 		}
 
 		if destIsRef {
 			if firstAssignToDest {
 				if !v.IsNil() && !dest.Equal(v.Type) {
-					self.pushErr(errorToken, "mismatched types: @ and @",
+					self.pushErr(errorToken, "mismatched types: `@` and `@`",
 						dest.String(), v.Type.String())
 					return false
 				}
 			} else if !v.IsNil() {
 				self.pushErr(errorToken,
-					"reference pointer type @ can only assign to nil",
+					"after initialization, a reference of type `@` can only be assigned `nil`",
 					dest.String())
 				return false
 			}
@@ -956,7 +956,7 @@ impl sema {
 		if self._checkTypeCompatibility(dest, src, errorToken, flags) {
 			return true
 		}
-		self.pushErr(errorToken, "mismatched types: @ and @", dest.String(), src.String())
+		self.pushErr(errorToken, "mismatched types: `@` and `@`", dest.String(), src.String())
 		return false
 	}
 
@@ -967,14 +967,14 @@ impl sema {
 		if src.untyped && src.IsConst() {
 			match {
 			| src.Constant.IsInt():
-				self.pushErr(errorToken, "mismatched types: @ and @", dest.String(), "untyped integer ("+src.Constant.String()+")")
+				self.pushErr(errorToken, "mismatched types: `@` and `@`", dest.String(), "untyped integer ("+src.Constant.String()+")")
 				return
 			| src.Constant.IsF64():
-				self.pushErr(errorToken, "mismatched types: @ and @", dest.String(), "untyped float ("+src.Constant.String()+")")
+				self.pushErr(errorToken, "mismatched types: `@` and `@`", dest.String(), "untyped float ("+src.Constant.String()+")")
 				return
 			}
 		}
-		self.pushErr(errorToken, "mismatched types: @ and @", dest.String(), src.Type.String())
+		self.pushErr(errorToken, "mismatched types: `@` and `@`", dest.String(), src.Type.String())
 	}
 
 	fn checkTypeCompatibility1(mut &self,
@@ -1288,14 +1288,14 @@ impl sema {
 			// The isValidModelForRef function checks expression more deeply.
 			mut unary, _ := v.Model.(&UnaryExpr)
 			if unary == nil || !isValidModelForRef(unary.Expr.Model) {
-				self.pushErr(errorToken, "references requires variable based pointer expression for initialization")
+				self.pushErr(errorToken, "a reference must be initialized with a pointer expression based on a variable")
 				return false
 			}
 		}
 
 		// Check mutability for the reference pointer.
 		if leftMut && !v.Mutable {
-			self.pushErr(errorToken, "mutable reference points to immutable memory")
+			self.pushErr(errorToken, "a mutable reference cannot point to immutable memory")
 			return false
 		}
 
@@ -1354,13 +1354,13 @@ impl sema {
 
 			// Check classical assignment mutability.
 			if !v.IsConst() && v.Type.Mutable() || v.Type.Flags&F_VARIADIC != 0 {
-				self.pushErr(errorToken, "immutable data cannot be assigned to a mutable memory because of type @, which is mutable", v.Type.String())
+				self.pushErr(errorToken, "immutable data of mutable type `@` cannot be assigned to mutable memory", v.Type.String())
 				return false
 			}
 			// Check interior mutability risk for the struct copy.
 			s := v.Type.Struct()
 			if s != nil && self.isMutRiskyStruct(s) {
-				self.pushErr(errorToken, "type @ cannot be copied to the mutable memory, due to it is mutable", v.Type.String())
+				self.pushErr(errorToken, "struct type `@` has interior mutability and cannot be copied from immutable memory to mutable memory", v.Type.String())
 				return false
 			}
 		}
@@ -1396,7 +1396,7 @@ impl sema {
 		referencer.tains = ta.AST.Flags&ast::F_STRICT != 0
 		ok = self.checkTypeSymWithRefers(ta.AST.Type, &ta.Type, l, generics, referencer)
 		if ok && ta.Type.Array() != nil && ta.Type.Array().Auto {
-			self.pushErr(ta.AST.Type.Token, "auto-sized arrays are not allowed as value type")
+			self.pushErr(ta.AST.Type.Token, "auto-sized array type cannot be used as the type of a type alias")
 			ok = false
 		}
 		if prev != nil {
@@ -1410,7 +1410,7 @@ impl sema {
 		mut prev: &referencer,
 		mut l: Lookup): (ok: bool) {
 		if jule::IsBlank(ta.AST.Name) {
-			self.pushErr(ta.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(ta.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		}
 		if ta.Type != nil {
 			// already checked
@@ -1446,7 +1446,7 @@ impl sema {
 				return true
 			}
 		} else if len(ta.Generics) > 0 {
-			self.pushErr(ta.AST.Token, "soft type alias cannot have generics")
+			self.pushErr(ta.AST.Token, "soft type alias (declared with `=`) cannot have generics")
 			self.pushSuggestion("define as strict type alias, like; type @[Generics]: Type", ta.AST.Name)
 			return false
 		}
@@ -1466,7 +1466,7 @@ impl sema {
 		ta.Type.Flags = ta.Flags & F_GENERIC
 
 		if ta.AST.Flags&ast::F_STRICT == 0 && ta.AST.Flags&ast::F_EXTERN != 0 {
-			self.pushErr(ta.AST.Token, "external types cannot be soft type alias")
+			self.pushErr(ta.AST.Token, "external type alias cannot be a soft type alias (declared with `=`)")
 			self.pushSuggestion("define as strict type alias, like; type @: Type", ta.AST.Name)
 		}
 		return true
@@ -1475,7 +1475,7 @@ impl sema {
 	// Checks type alias declaration with duplicated identifiers.
 	fn checkTypeAliasDeclDup(mut &self, mut ta: &TypeAlias) {
 		if self.isDuplicatedName(uintptr(ta), ta.AST.Name, ta.AST.Flags&ast::F_EXTERN != 0) {
-			self.pushErr(ta.AST.Token, "identifier @ is duplicated in this scope", ta.AST.Name)
+			self.pushErr(ta.AST.Token, "identifier `@` is already defined in this scope", ta.AST.Name)
 		}
 		self.checkTypeAliasDecl(ta, nil, self)
 	}
@@ -1504,7 +1504,7 @@ impl sema {
 		}
 		ok = self.checkTypeSym(item.AST.Type, &item.Type, self)
 		if ok && item.Type.Array() != nil && item.Type.Array().Auto {
-			self.pushErr(item.AST.Type.Token, "auto-sized arrays are not allowed as value type")
+			self.pushErr(item.AST.Type.Token, "auto-sized array type cannot be used as a type-enum item type")
 			ok = false
 		}
 		if ok {
@@ -1515,19 +1515,19 @@ impl sema {
 
 	fn checkTypeEnumDecl(mut &self, mut e: &TypeEnum) {
 		if jule::IsBlank(e.AST.Name) {
-			self.pushErr(e.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(e.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if self.isDuplicatedName(uintptr(e), e.AST.Name, false) {
-			self.pushErr(e.AST.Token, "identifier @ is duplicated in this scope", e.AST.Name)
+			self.pushErr(e.AST.Token, "identifier `@` is already defined in this scope", e.AST.Name)
 		}
 
 		if len(e.Items) == 0 {
-			self.pushErr(e.AST.Token, "enum @ have not any member", conv::Quote(e.AST.Name))
+			self.pushErr(e.AST.Token, "enum `@` has no items, an enum must have at least one item", e.AST.Name)
 			return
 		}
 
 		for (_, mut item) in e.Items {
 			if item.AST.Type == nil {
-				self.pushErr(item.AST.Token, "missing type")
+				self.pushErr(item.AST.Token, "type-enum item is missing its type")
 				continue
 			}
 			ok := self.checkTypeEnumItemType(e, item)
@@ -1537,7 +1537,7 @@ impl sema {
 			// Disallow plain <any> type, but allow strict type aliases to type <any>.
 			p := item.Type.Prim()
 			if item.Type.SoftStruct() == nil && p != nil && p.IsAny() {
-				self.pushErr(item.AST.Token, "type any does not makes sense in type-enum")
+				self.pushErr(item.AST.Token, "type `any` cannot be used as a type-enum item type")
 			}
 		}
 	}
@@ -1564,13 +1564,13 @@ impl sema {
 			if item.AST.Name == "" {
 				continue
 			} else if jule::IsBlank(item.AST.Name) {
-				self.pushErr(item.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+				self.pushErr(item.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 			} else {
 				for _, citem in items {
 					if item == citem {
 						break
 					} else if item.AST.Name == citem.AST.Name {
-						self.pushErr(item.AST.Token, "identifier @ is duplicated in this scope", item.AST.Name)
+						self.pushErr(item.AST.Token, "identifier `@` is already defined in this scope", item.AST.Name)
 						break
 					}
 				}
@@ -1580,13 +1580,13 @@ impl sema {
 
 	fn precheckEnumDecl(mut &self, mut e: &Enum) {
 		if jule::IsBlank(e.AST.Name) {
-			self.pushErr(e.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(e.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if self.isDuplicatedName(uintptr(e), e.AST.Name, false) {
-			self.pushErr(e.AST.Token, "identifier @ is duplicated in this scope", e.AST.Name)
+			self.pushErr(e.AST.Token, "identifier `@` is already defined in this scope", e.AST.Name)
 		}
 
 		if len(e.Items) == 0 {
-			self.pushErr(e.AST.Token, "enum @ have not any member", conv::Quote(e.AST.Name))
+			self.pushErr(e.AST.Token, "enum `@` has no items, an enum must have at least one item", e.AST.Name)
 			return
 		}
 
@@ -1603,13 +1603,13 @@ impl sema {
 
 		mut t := e.Type.Prim()
 		if t == nil {
-			self.pushErr(e.AST.Token, "invalid type for enum: "+t.String())
+			self.pushErr(e.AST.Token, "invalid enum type: "+t.String()+", expected an integer or string type")
 			return
 		}
 
 		supportsIota := types::IsInt(t.String())
 		if !t.IsString() && !supportsIota {
-			self.pushErr(e.AST.Token, "invalid type for enum: "+t.String())
+			self.pushErr(e.AST.Token, "invalid enum type: "+t.String()+", expected an integer or string type")
 			return
 		}
 		for (_, mut item) in e.Items {
@@ -1662,7 +1662,7 @@ impl sema {
 		ok = true
 		for i, g in generics {
 			if jule::IsBlank(g.Name) {
-				self.pushErr(g.Token, "blank identifier cannot be used as an identifier for this declaration")
+				self.pushErr(g.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 				ok = false
 				continue
 			}
@@ -1675,7 +1675,7 @@ impl sema {
 					// Skip current and following generics.
 					break duplicationLookup
 				| g.Name == ct.Name:
-					self.pushErr(g.Token, "identifier @ is duplicated in this scope", g.Name)
+					self.pushErr(g.Token, "identifier `@` is already defined in this scope", g.Name)
 					ok = false
 					break duplicationLookup
 				}
@@ -1692,7 +1692,7 @@ impl sema {
 			for _, g in f.AST.Generics {
 				if p.AST.Name == g.Name {
 					ok = false
-					self.pushErr(p.AST.Token, "identifier @ is duplicated in this scope", p.AST.Name)
+					self.pushErr(p.AST.Token, "identifier `@` is already defined in this scope", p.AST.Name)
 					continue check
 				}
 			}
@@ -1711,7 +1711,7 @@ impl sema {
 					break paramsLookup
 				| p.AST.Name == jp.AST.Name:
 					ok = false
-					self.pushErr(p.AST.Token, "identifier @ is duplicated in this scope", p.AST.Name)
+					self.pushErr(p.AST.Token, "identifier `@` is already defined in this scope", p.AST.Name)
 					continue check
 				}
 			}
@@ -1756,7 +1756,7 @@ impl sema {
 			}
 			continue
 		exist:
-			self.pushErr(v, "identifier @ is duplicated in this scope", v.Kind)
+			self.pushErr(v, "identifier `@` is already defined in this scope", v.Kind)
 			ok = false
 		}
 
@@ -1787,12 +1787,12 @@ impl sema {
 		// Check special cases for reserved functions, ignore method ones.
 		if f.IsEntryPoint() && f.Owner == nil {
 			if !FuncPattern.Main(f) {
-				self.pushErr(f.AST.Token, "invalid entry point function")
+				self.pushErr(f.AST.Token, "invalid entry point function, `main` must have no parameters, no return type, and no generics, and cannot be `unsafe`, `static`, `extern`, or fallible")
 				self.pushSuggestion("expected; fn main()")
 			}
 		} else if f.IsInit() && f.Owner == nil {
 			if !FuncPattern.Init(f) {
-				self.pushErr(f.AST.Token, "invalid initializer function")
+				self.pushErr(f.AST.Token, "invalid initializer function, `init` must have no parameters, no return type, and no generics, and cannot be `unsafe`, `static`, `extern`, or fallible")
 				self.pushSuggestion("expected; fn init()")
 			}
 		}
@@ -1836,7 +1836,7 @@ impl sema {
 			t.Inherits = append(t.Inherits, it)
 			mut t2 := it.Trait()
 			if t2 == nil {
-				self.pushErr(itAST.Token, "trait @ cannot inherit @, type should be trait", t.AST.Name, it.String())
+				self.pushErr(itAST.Token, "trait `@` cannot inherit `@`, because it is not a trait", t.AST.Name, it.String())
 				ok = false
 				continue
 			}
@@ -1845,7 +1845,7 @@ impl sema {
 					break
 				}
 				if it2 != nil && it.Equal(it2) {
-					self.pushErr(itAST.Token, "identifier @ is duplicated in this scope", t2.AST.Name)
+					self.pushErr(itAST.Token, "identifier `@` is already defined in this scope", t2.AST.Name)
 					ok = false
 					break
 				}
@@ -1885,7 +1885,7 @@ impl sema {
 					t1f := self.getTraitCheckFuncKind(t1m)
 					t2f := self.getTraitCheckFuncKind(t2m)
 					if !t1f.equalTrait(t2f) {
-						self.pushErr(t.AST.Inherits[i].Token, "trait @ inherits trait @, but the same identifiers are implemented different:\n       @\n       @",
+						self.pushErr(t.AST.Inherits[i].Token, "trait `@` inherits trait `@`, but both declare a method with the same name and a different signature:\n       @\n       @",
 							t.AST.Name, t2.AST.Name, t1f.GetKindString(true), t2f.GetKindString(true))
 						return
 					}
@@ -1896,7 +1896,7 @@ impl sema {
 
 	fn checkTraitDeclMethod(mut &self, mut f: &Func) {
 		if jule::IsBlank(f.AST.Name) {
-			self.pushErr(f.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(f.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if jule::IsAnon(f.AST.Name) {
 			self.pushErr(f.AST.Token, "anonymous functions are not allowed in this scope")
 		}
@@ -1919,7 +1919,7 @@ impl sema {
 			}
 
 			if t.findMethodInherit(f.AST.Name) != nil {
-				self.pushErr(f.AST.Token, "identifier @ is duplicated in this scope", f.AST.Name)
+				self.pushErr(f.AST.Token, "identifier `@` is already defined in this scope", f.AST.Name)
 				continue
 			}
 
@@ -1936,7 +1936,7 @@ impl sema {
 					// Skip current and following methods.
 					break duplicateLookup
 				| f.AST.Name == jf.AST.Name:
-					self.pushErr(f.AST.Token, "identifier @ is duplicated in this scope", f.AST.Name)
+					self.pushErr(f.AST.Token, "identifier `@` is already defined in this scope", f.AST.Name)
 					break duplicateLookup
 				}
 			}
@@ -1945,9 +1945,9 @@ impl sema {
 
 	fn checkTraitDecl(mut &self, mut t: &Trait) {
 		if jule::IsBlank(t.AST.Name) {
-			self.pushErr(t.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(t.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if self.isDuplicatedName(uintptr(t), t.AST.Name, false) {
-			self.pushErr(t.AST.Token, "identifier @ is duplicated in this scope", t.AST.Name)
+			self.pushErr(t.AST.Token, "identifier `@` is already defined in this scope", t.AST.Name)
 		}
 
 		self.checkTraitDeclInherits(t)
@@ -1970,7 +1970,7 @@ impl sema {
 		ok = true
 		for _, f in _impl.Methods {
 			if base.FindMethod(f.Name) == nil {
-				self.pushErr(f.Token, "undefined name for trait @: @", conv::Quote(base.AST.Name), conv::Quote(f.Name))
+				self.pushErr(f.Token, "method `@` is not declared in trait `@`", f.Name, base.AST.Name)
 				ok = false
 			}
 		}
@@ -1984,7 +1984,7 @@ impl sema {
 		for (_, mut f) in _impl.Methods {
 			if dest.FindMethod(f.Name, f.Flags&ast::F_STATIC != 0) != nil ||
 				dest.FindField(f.Name) != nil {
-				self.pushErr(f.Token, "identifier @ is duplicated in scope of struct", dest.AST.Name, f.Name)
+				self.pushErr(f.Token, "identifier `@` is already defined as a field or method of struct `@`", f.Name, dest.AST.Name)
 				ok = false
 				continue
 			}
@@ -1993,7 +1993,7 @@ impl sema {
 				for _, fg in f.Generics {
 					for _, dg in dest.AST.Generics {
 						if fg.Name == dg.Name {
-							self.pushErr(fg.Token, "methods cannot have the same generic identifier as owner: "+conv::Quote(fg.Name))
+							self.pushErr(fg.Token, "method generic parameter `@` has the same name as a generic parameter of its struct", fg.Name)
 							ok = false
 						}
 					}
@@ -2028,7 +2028,7 @@ impl sema {
 		}
 		mut base := baseT.Trait()
 		if base == nil {
-			self.pushErr(decl.Base.Token, "base type @ is invalid for impl statement", baseT.String())
+			self.pushErr(decl.Base.Token, "base type `@` of impl is not a trait", baseT.String())
 			self.pushSuggestion("expected trait type")
 			return
 		}
@@ -2039,8 +2039,8 @@ impl sema {
 		}
 		mut destS := destT.SoftStruct()
 		if destS == nil {
-			self.pushErr(decl.Dest.Token, "destination type @ is invalid for impl statement", destT.String())
-			self.pushSuggestion("expected structure type")
+			self.pushErr(decl.Dest.Token, "destination type `@` of impl is not a struct", destT.String())
+			self.pushSuggestion("expected struct type")
 			return
 		}
 
@@ -2048,7 +2048,7 @@ impl sema {
 		destFile := self.importer.GetFileSet(dest.AST.Token.FileSetID)
 
 		if destFile.Dir() != self.file.File.Dir() {
-			self.pushErr(decl.Dest.Token, "illegal implementation to structure comes from different package")
+			self.pushErr(decl.Dest.Token, "cannot implement methods for a struct declared in a different package")
 			return
 		}
 
@@ -2068,15 +2068,15 @@ impl sema {
 		}
 		mut destS := destT.SoftStruct()
 		if destS == nil {
-			self.pushErr(decl.Dest.Token, "destination type @ is invalid for impl statement", destT.String())
-			self.pushSuggestion("expected structure type")
+			self.pushErr(decl.Dest.Token, "destination type `@` of impl is not a struct", destT.String())
+			self.pushSuggestion("expected struct type")
 			return
 		}
 
 		mut dest := destS.Decl
 		destFile := self.importer.GetFileSet(dest.AST.Token.FileSetID)
 		if destFile.Dir() != self.file.File.Dir() {
-			self.pushErr(decl.Dest.Token, "illegal implementation to structure comes from different package")
+			self.pushErr(decl.Dest.Token, "cannot implement methods for a struct declared in a different package")
 			return
 		}
 
@@ -2106,7 +2106,7 @@ impl sema {
 
 		if decl.IsTypeInferred() {
 			if !decl.IsInitialized() && groupError {
-				self.pushErr(decl.AST.Token, "variable needs to be initialized for type inference")
+				self.pushErr(decl.AST.Token, "variable declared without a type needs an initializer expression to infer its type")
 			}
 		} else {
 			mut refers := (&ReferenceStack)(nil)
@@ -2123,27 +2123,27 @@ impl sema {
 
 		if decl.AST.Flags&ast::F_REFERENCE != 0 {
 			if decl.AST.Flags&ast::F_CONST != 0 {
-				self.pushErr(decl.AST.Token, "constant variable cannot be reference")
+				self.pushErr(decl.AST.Token, "constant variable cannot be a reference")
 			}
 			if decl.AST.Flags&ast::F_STATIC != 0 {
-				self.pushErr(decl.AST.Token, "static variables cannot be reference")
+				self.pushErr(decl.AST.Token, "global variable cannot be a reference")
 			}
 		}
 
 		noinit := findDirective(decl.AST.Directives, directive::Noinit) != nil
 		if decl.IsInitialized() {
 			if noinit {
-				self.pushErr(decl.AST.Token, "variable marked as \"#noinit\" but have an initialize expression")
+				self.pushErr(decl.AST.Token, "variable marked with `#noinit` cannot have an initializer expression")
 			}
 		} else {
 			if groupError {
-				self.pushErr(decl.AST.Token, "constant variable must be initialized explicitly")
+				self.pushErr(decl.AST.Token, "constant variable must have an initializer expression")
 			}
 			if !noinit && decl.AST.Flags&ast::F_EXTERN == 0 && decl.AST.Flags&ast::F_STATIC != 0 {
-				self.pushErr(decl.AST.Token, "static variable must be initialized explicitly")
+				self.pushErr(decl.AST.Token, "global variable must have an initializer expression, or be marked with `#noinit`")
 			}
 			if decl.AST.Flags&ast::F_REFERENCE != 0 {
-				self.pushErr(decl.AST.Token, "reference variable must be initialized explicitly")
+				self.pushErr(decl.AST.Token, "reference variable must have an initializer expression")
 			}
 		}
 	}
@@ -2153,7 +2153,7 @@ impl sema {
 	fn checkGlobalVarDecl(mut &self, mut decl: &Var) {
 		if !jule::IsBlank(decl.AST.Name) &&
 			self.isDuplicatedName(uintptr(decl), decl.AST.Name, decl.AST.Flags&ast::F_EXTERN != 0) {
-			self.pushErr(decl.AST.Token, "identifier @ is duplicated in this scope", decl.AST.Name)
+			self.pushErr(decl.AST.Token, "identifier `@` is already defined in this scope", decl.AST.Name)
 		}
 		const externConstMask = ast::F_EXTERN | ast::F_CONST
 		if decl.AST.Flags&externConstMask == externConstMask {
@@ -2192,7 +2192,7 @@ impl sema {
 			}
 			if !exist {
 				const Name = true
-				self.pushErr(strct.AST.Token, "trait @ implements but structure @ does not; @", trt.AST.Name, strct.AST.Name, tfK.GetKindString(Name))
+				self.pushErr(strct.AST.Token, "struct `@` does not implement trait `@`, expected method: @", strct.AST.Name, trt.AST.Name, tfK.GetKindString(Name))
 				ok = false
 			}
 		}
@@ -2219,7 +2219,7 @@ impl sema {
 				if f == cf {
 					break
 				} else if f.AST.Name == cf.AST.Name {
-					self.pushErr(f.AST.Token, "identifier @ is duplicated in this scope", f.AST.Name)
+					self.pushErr(f.AST.Token, "identifier `@` is already defined in this scope", f.AST.Name)
 					ok = false
 				}
 			}
@@ -2243,9 +2243,9 @@ impl sema {
 
 	fn checkStructDecl(mut &self, mut s: &Struct) {
 		if jule::IsBlank(s.AST.Name) {
-			self.pushErr(s.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(s.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if self.isDuplicatedName(uintptr(s), s.AST.Name, s.AST.Flags&ast::F_EXTERN != 0) {
-			self.pushErr(s.AST.Token, "identifier @ is duplicated in this scope", s.AST.Name)
+			self.pushErr(s.AST.Token, "identifier `@` is already defined in this scope", s.AST.Name)
 		}
 
 		self.checkDirectives(s.AST.Directives, s)
@@ -2300,7 +2300,7 @@ impl sema {
 
 	fn checkFuncDecl(mut &self, mut f: &Func) {
 		if jule::IsBlank(f.AST.Name) {
-			self.pushErr(f.AST.Token, "blank identifier cannot be used as an identifier for this declaration")
+			self.pushErr(f.AST.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 		} else if f.IsAnon() {
 			self.pushErr(f.AST.Token, "anonymous functions are not allowed in this scope")
 		}
@@ -2315,7 +2315,7 @@ impl sema {
 					return
 				}
 			}
-			self.pushErr(f.AST.Token, "identifier @ is duplicated in this scope", f.AST.Name)
+			self.pushErr(f.AST.Token, "identifier `@` is already defined in this scope", f.AST.Name)
 		}
 	}
 
@@ -2384,13 +2384,13 @@ impl sema {
 	fn checkDataForTypeInference(mut *self, v: &Value, errToken: &token::Token): bool {
 		match {
 		| v.IsNil():
-			self.pushErr(errToken, "value \"nil\" cannot be type inferred")
+			self.pushErr(errToken, "value `nil` cannot be used for type inference")
 			return false
 		| v.IsVoid():
-			self.pushErr(errToken, "value \"void\" cannot be type inferred")
+			self.pushErr(errToken, "`void` value cannot be used for type inference")
 			return false
 		| v.Type.Flags&F_VARIADIC != 0:
-			self.pushErr(errToken, "variadic value cannot be type inferred")
+			self.pushErr(errToken, "variadic value cannot be used for type inference")
 			return false
 		|:
 			return true
@@ -2405,7 +2405,7 @@ impl sema {
 		if v.AST.Flags&ast::F_STATIC != 0 && v.Value != nil {
 			fc, isFuncCall := v.Value.Model.(&FuncCallExpr)
 			if isFuncCall && fc.Func.Decl != nil && fc.Func.Decl.AST.Flags&ast::F_FALLIBLE != 0 {
-				self.pushErr(v.AST.X.Token, "using of fallible function disallowed in this scope")
+				self.pushErr(v.AST.X.Token, "a fallible function cannot be called in the initializer of a global variable")
 				self.pushSuggestion("wrap the fallible function with a non-fallible function")
 			}
 		}
@@ -2460,7 +2460,7 @@ impl sema {
 
 		if v.AST.Flags&ast::F_CONST != 0 {
 			if !v.Value.IsConst() && !v.Value.Type.comptime() {
-				self.pushErr(v.AST.X.Token, "expression must be constant")
+				self.pushErr(v.AST.X.Token, "initializer of a constant variable must be a constant expression")
 			}
 		} else {
 			v.Value.Constant = nil
@@ -2506,7 +2506,7 @@ impl sema {
 						}
 						goto Eval
 					} else {
-						self.pushErr(v.AST.Token, "first member of the variable group must be initialized")
+						self.pushErr(v.AST.Token, "the first variable of a group must have an initializer expression")
 					}
 					return false
 				}
@@ -2942,20 +2942,20 @@ impl sema {
 		// If the function is a `#future` function, check for the scope pattern.
 		if isFuture {
 			if len(f.Scope.Stmts) == 0 {
-				self.pushErr(f.Decl.AST.Token, "a `#future` function must be call the built-in `future` function in its body")
+				self.pushErr(f.Decl.AST.Token, "a `#future` function must call the built-in `future` function in its body")
 				self.pushSuggestion("return a future like this: future(ready(...), suspend(...))")
 			} else if len(f.Scope.Stmts) > 1 {
-				self.pushErr(f.Decl.AST.Token, "a `#future` function must only be call the built-in `future` function in its body")
+				self.pushErr(f.Decl.AST.Token, "a `#future` function must only call the built-in `future` function in its body")
 				self.pushSuggestion("remove the trailing statements from the function body")
 			} else {
 				mut v, mut ok := f.Scope.Stmts[0].(&Value)
 				if !ok {
-					self.pushErr(f.Decl.AST.Token, "a `#future` function must only be call the built-in `future` function in its body")
+					self.pushErr(f.Decl.AST.Token, "a `#future` function must only call the built-in `future` function in its body")
 					self.pushSuggestion("return a future like this: future(ready(...), suspend(...))")
 				} else {
 					_, ok = v.Model.(&BuiltinFutureCallExpr)
 					if !ok {
-						self.pushErr(f.Decl.AST.Token, "a `#future` function must only be call the built-in `future` function in its body")
+						self.pushErr(f.Decl.AST.Token, "a `#future` function must only call the built-in `future` function in its body")
 						self.pushSuggestion("return a future like this: future(ready(...), suspend(...))")
 					}
 				}
@@ -3017,14 +3017,14 @@ impl sema {
 			len(f.Params) != 1 ||
 			f.Decl.Params[0].AST.Flags&ast::F_MUTABLE != 0 ||
 			f.Decl.Params[0].AST.Flags&ast::F_REFERENCE != 0 {
-			self.pushErr(f.Decl.AST.Token, "wrong test function declaration")
+			self.pushErr(f.Decl.AST.Token, "invalid test function signature, a test function must have exactly one non-mutable, non-reference parameter of type `&testing::T`, no return type, no generics, and cannot be `unsafe`")
 			self.pushSuggestion("proper declaration; fn myTest(t: &testing::T)")
 			return
 		}
 
 		mut sptr := f.Params[0].Type.Sptr()
 		if sptr == nil {
-			self.pushErr(f.Decl.AST.Token, "wrong test function declaration")
+			self.pushErr(f.Decl.AST.Token, "invalid test function signature, a test function must have exactly one non-mutable, non-reference parameter of type `&testing::T`, no return type, no generics, and cannot be `unsafe`")
 			self.pushSuggestion("proper declaration; fn myTest(t: &testing::T)")
 			return
 		}
@@ -3036,7 +3036,7 @@ impl sema {
 				return
 			}
 		}
-		self.pushErr(f.Decl.AST.Token, "wrong test function declaration")
+		self.pushErr(f.Decl.AST.Token, "invalid test function signature, a test function must have exactly one non-mutable, non-reference parameter of type `&testing::T`, no return type, no generics, and cannot be `unsafe`")
 		self.pushSuggestion("proper declaration; fn myTest(t: &testing::T)")
 	}
 

@@ -220,12 +220,12 @@ fn findPackageBuiltinDef(linkPath: string, name: string): any {
 
 fn builtinCallerPrint(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "expression is missing for print/println")
+		e.pushErr(fc.Token, "missing argument in call to `print` or `println`")
 		e.pushSuggestion("call like; print(value)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to print")
+		e.pushErr(fc.Token, "too many arguments in call to `print`")
 		e.pushSuggestion("call like; print(value)")
 	}
 
@@ -236,7 +236,7 @@ fn builtinCallerPrint(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	}
 
 	if !isBuiltinStrConvertible(expr.Type) {
-		e.pushErr(arg.Token, "invalid expression")
+		e.pushErr(arg.Token, "type `@` cannot be printed", expr.Type.String())
 		return nil
 	}
 	if expr.untyped && expr.IsConst() && expr.Constant.IsInt() {
@@ -270,12 +270,12 @@ fn builtinCallerPrintln(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &V
 
 fn builtinCallerNew(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "type is missing of allocation")
+		e.pushErr(fc.Token, "missing type argument in call to `new`")
 		e.pushSuggestion("call like; new(Type), it returns &Type")
 		return nil
 	}
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to new")
+		e.pushErr(fc.Token, "too many arguments in call to `new`")
 		e.pushSuggestion("call like; new(Type), it returns &Type")
 	}
 
@@ -285,7 +285,7 @@ fn builtinCallerNew(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value
 	}
 
 	if !t.Decl {
-		e.pushErr(fc.Args[0].Token, "invalid type")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `new`, expected a type but found a value")
 		e.pushSuggestion("expected type declaration, found value")
 		return nil
 	}
@@ -331,12 +331,12 @@ fn builtinCallerNew(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value
 
 fn builtinCallerPanic(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "message is missing of panic")
+		e.pushErr(fc.Token, "missing message argument in call to `panic`")
 		e.pushSuggestion("call like; panic(message)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to panic")
+		e.pushErr(fc.Token, "too many arguments in call to `panic`")
 		e.pushSuggestion("call like; panic(message)")
 	}
 
@@ -346,7 +346,7 @@ fn builtinCallerPanic(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	}
 
 	if expr.Type.Prim() == nil || !expr.Type.Prim().IsString() {
-		e.pushErr(fc.Token, "message of panics calls must be string")
+		e.pushErr(fc.Token, "the message of `panic` must be a string")
 	}
 
 	mut v := buildVoidValue()
@@ -361,14 +361,14 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 	if len(fc.Args) == 0 {
 		// All types of the make function, takes at least an argument.
 		// So if function called like make(), push an error and return immediately.
-		e.pushErr(fc.Token, "type is missing of allocation")
+		e.pushErr(fc.Token, "missing type argument in call to `make`")
 		e.pushSuggestion("call like; make(Type, ...)")
 		return nil
 	}
 	if len(fc.Args) > 3 {
 		// Any type of make function, can't take more than 3 arguments, but we have.
 		// Push an error and return immediately, do not evaluate the result.
-		e.pushErr(fc.Token, "passed more argument than expected to make")
+		e.pushErr(fc.Token, "too many arguments in call to `make`")
 		e.pushSuggestion("call like; make(Type, ...)")
 		return nil
 	}
@@ -383,14 +383,14 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 	| !t.Decl:
 		// Type is not declaration, so it is not a type declaration.
 		// Push an error and return as nil immediately.
-		e.pushErr(fc.Args[0].Token, "invalid type")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `make`, expected a type but found a value")
 		e.pushSuggestion("expected type declaration, found value")
 		return nil
 	| t.Type.Chan() != nil:
 		// Type is channel. Make channel initialization.
 		if len(fc.Args) > 2 {
 			// The channel type variants can take up to 2 arguments, but we have more.
-			e.pushErr(fc.Token, "passed more argument than expected to make")
+			e.pushErr(fc.Token, "too many arguments in call to `make`")
 			e.pushSuggestion("call like; make(Type, ...)")
 			return nil
 		}
@@ -413,7 +413,7 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 		if len(fc.Args) < 2 {
 			// The slice type variants always must have to length argument for
 			// making slice allocation, but we have not.
-			e.pushErr(fc.Token, "size is missing of slice allocation")
+			e.pushErr(fc.Token, "missing length argument for the slice allocation in call to `make`")
 			e.pushSuggestion("call like; make(Type, Length) or make(Type, Length, Capacity)")
 			return nil
 		}
@@ -442,7 +442,7 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 		// Type is map. Make map allocation.
 		if len(fc.Args) > 2 {
 			// The map type variants can take up to 2 arguments, but we have more.
-			e.pushErr(fc.Token, "passed more argument than expected to make")
+			e.pushErr(fc.Token, "too many arguments in call to `make`")
 			e.pushSuggestion("call like; make(Type, ...)")
 			return nil
 		}
@@ -462,7 +462,7 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 	|:
 		// Type is not supported by the make function.
 		// Push an error and return as nil immediately.
-		e.pushErr(fc.Args[0].Token, "type @ is invalid for function make", t.Type.String())
+		e.pushErr(fc.Args[0].Token, "type `@` is invalid for `make`", t.Type.String())
 		e.pushSuggestion("expected slice or channel type")
 		return nil
 	}
@@ -471,11 +471,11 @@ fn builtinCallerMake(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 fn builtinCallerAppend(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 2 {
 		if len(fc.Args) == 1 {
-			e.pushErr(fc.Token, "values are missing to append")
+			e.pushErr(fc.Token, "missing values in call to `append`")
 			e.pushSuggestion("call like; append(dest, values...)")
 			return nil
 		}
-		e.pushErr(fc.Token, "destination and values are missing to append")
+		e.pushErr(fc.Token, "missing destination and values in call to `append`")
 		e.pushSuggestion("call like; append(dest, values...)")
 		return nil
 	}
@@ -488,7 +488,7 @@ fn builtinCallerAppend(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 
 	mut s := t.Type.Slice()
 	if s == nil {
-		e.pushErr(firstArg.Token, "invalid expression")
+		e.pushErr(firstArg.Token, "invalid first argument for `append`, type `@` is not a slice", t.Type.String())
 		e.pushSuggestion("expected slice expression")
 		return nil
 	}
@@ -514,7 +514,7 @@ fn builtinCallerAppend(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 	mut variadic, _ := secondArg.Data.(&ast::VariadicExpr)
 	if variadic != nil {
 		if len(fc.Args) > 2 {
-			e.pushErr(fc.Args[2].Token, "variadic argument cannot be used with plain arguments")
+			e.pushErr(fc.Args[2].Token, "a variadic argument cannot be used together with other arguments for the variadic parameter")
 		}
 		e.prefix = t.Type
 		mut e1 := e.evalExpr(variadic.X, evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -545,7 +545,7 @@ fn builtinCallerAppend(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 		}
 
 		if !e1.Type.Variadicable() {
-			e.pushErr(secondArg.Token, "type @ is not variadicable", e1.Type.String())
+			e.pushErr(secondArg.Token, "type `@` cannot be used as a variadic argument", e1.Type.String())
 			return nil
 		}
 
@@ -627,7 +627,7 @@ fn builtinCallerAppend(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 			return nil
 		}
 		if e1.Type.Flags&F_VARIADIC != 0 {
-			e.pushErr(arg.Token, "variadic argument cannot be used with plain arguments")
+			e.pushErr(arg.Token, "a variadic argument cannot be used together with other arguments for the variadic parameter")
 		}
 		// Temporarily set value type as variadic to obtain good error messages with
 		// decent type information data.
@@ -698,13 +698,13 @@ fn callerCopySlice(mut dest: &Value, mut e: &eval, mut fc: &ast::CallExpr, mut v
 		// If actual types are equal, then copy is safe.
 		// No matter strict type aliases.
 		if !dest.Type.ActualEqual(src.Type) {
-			e.pushErr(fc.Args[1].Token, "mismatched types: @ and @", dest.Type.String(), src.Type.String())
+			e.pushErr(fc.Args[1].Token, "mismatched types: `@` and `@`", dest.Type.String(), src.Type.String())
 		}
 	} else {
 		destPrim := dest.Type.Slice().Value.Prim()
 		prim := src.Type.Prim()
 		if destPrim == nil || prim == nil || !prim.IsString() || !destPrim.IsU8() {
-			e.pushErr(fc.Args[1].Token, "mismatched types: @ and @", dest.Type.String(), src.Type.String())
+			e.pushErr(fc.Args[1].Token, "mismatched types: `@` and `@`", dest.Type.String(), src.Type.String())
 		}
 	}
 
@@ -734,16 +734,16 @@ fn callerCopySlice(mut dest: &Value, mut e: &eval, mut fc: &ast::CallExpr, mut v
 fn builtinCallerCopy(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 2 {
 		if len(fc.Args) == 1 {
-			e.pushErr(fc.Token, "source is missing to copy")
+			e.pushErr(fc.Token, "missing source in call to `copy`")
 			e.pushSuggestion("call like; copy(dest, src)")
 			return nil
 		}
-		e.pushErr(fc.Token, "destination and source is missing to copy")
+		e.pushErr(fc.Token, "missing destination and source in call to `copy`")
 		e.pushSuggestion("call like; copy(dest, src)")
 		return nil
 	}
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to copy")
+		e.pushErr(fc.Token, "too many arguments in call to `copy`")
 		e.pushSuggestion("call like; copy(dest, src)")
 	}
 
@@ -754,7 +754,7 @@ fn builtinCallerCopy(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Valu
 	| dest.Type.Slice() != nil:
 		return callerCopySlice(dest, e, fc, v)
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid type")
+		e.pushErr(fc.Args[0].Token, "invalid destination for `copy`, type `@` is not a slice", dest.Type.String())
 		e.pushSuggestion("expected slice destination")
 		return nil
 	}
@@ -813,12 +813,12 @@ fn callerLenComptime(mut v: &Value, n: int): &Value {
 
 fn builtinCallerLen(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "expression is missing for len")
+		e.pushErr(fc.Token, "missing argument in call to `len`")
 		e.pushSuggestion("call like; len(value)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to len")
+		e.pushErr(fc.Token, "too many arguments in call to `len`")
 		e.pushSuggestion("call like; len(value)")
 	}
 	mut dest := e.evalExpr1(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -848,7 +848,7 @@ fn builtinCallerLen(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value
 	| dest.Type.comptimeDecls() != nil:
 		return callerLenComptime(v, len(dest.Type.comptimeDecls().decls))
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "`len` does not support type `@`", dest.Type.String())
 		e.pushSuggestion("expected array, slice, string, map or supported comptime type")
 		return nil
 	}
@@ -871,12 +871,12 @@ fn callerCapChan(mut expr: &Value, mut v: &Value): &Value {
 
 fn builtinCallerCap(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "expression is missing for cap")
+		e.pushErr(fc.Token, "missing argument in call to `cap`")
 		e.pushSuggestion("call like; cap(value)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to cap")
+		e.pushErr(fc.Token, "too many arguments in call to `cap`")
 		e.pushSuggestion("call like; cap(value)")
 	}
 	mut dest := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -884,14 +884,14 @@ fn builtinCallerCap(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value
 	| dest == nil:
 		return nil
 	| dest.Decl:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `cap`, a type name cannot be used as a value")
 		return nil
 	| dest.Type.Slice() != nil:
 		return callerCapSlice(dest, v)
 	| dest.Type.Chan() != nil:
 		return callerCapChan(dest, v)
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "`cap` does not support type `@`", dest.Type.String())
 		e.pushSuggestion("expected slice type")
 		return nil
 	}
@@ -902,7 +902,7 @@ fn callerDeleteMap(mut e: &eval, mut fc: &ast::CallExpr, mut expr: &Value, mut v
 		e.pushErr(fc.Args[0].Token, "cannot delete from immutable memory")
 	}
 	if len(fc.Args) < 2 {
-		e.pushErr(fc.Token, "key is missing for map delete")
+		e.pushErr(fc.Token, "missing key in call to `delete` for a map")
 		e.pushSuggestion("call like; delete(map, key)")
 		return nil
 	}
@@ -915,7 +915,7 @@ fn callerDeleteMap(mut e: &eval, mut fc: &ast::CallExpr, mut expr: &Value, mut v
 	| key == nil:
 		return nil
 	| key.Decl:
-		e.pushErr(fc.Args[1].Token, "invalid expression")
+		e.pushErr(fc.Args[1].Token, "invalid key for `delete`, a type name cannot be used as a value")
 		return nil
 	|:
 		const Reference = false
@@ -932,12 +932,12 @@ fn callerDeleteMap(mut e: &eval, mut fc: &ast::CallExpr, mut expr: &Value, mut v
 
 fn builtinCallerDelete(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "source is missing for delete")
+		e.pushErr(fc.Token, "missing source in call to `delete`")
 		e.pushSuggestion("call like; delete(source, ...)")
 		return nil
 	}
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to delete")
+		e.pushErr(fc.Token, "too many arguments in call to `delete`")
 		e.pushSuggestion("call like; delete(source, ...)")
 	}
 	mut dest := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -945,12 +945,12 @@ fn builtinCallerDelete(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 	| dest == nil:
 		return nil
 	| dest.Decl:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `delete`, a type name cannot be used as a value")
 		return nil
 	| dest.Type.Map() != nil:
 		return callerDeleteMap(e, fc, dest, v)
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid first argument for `delete`, type `@` is not a map", dest.Type.String())
 		e.pushSuggestion("expected map type")
 		return nil
 	}
@@ -958,12 +958,12 @@ fn builtinCallerDelete(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Va
 
 fn builtinCallerClose(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "channel is missing to close")
+		e.pushErr(fc.Token, "missing channel in call to `close`")
 		e.pushSuggestion("call like; close(c)")
 		return nil
 	}
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to close")
+		e.pushErr(fc.Token, "too many arguments in call to `close`")
 		e.pushSuggestion("call like; close(c)")
 	}
 	mut dest := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -971,12 +971,12 @@ fn builtinCallerClose(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Val
 	| dest == nil:
 		return nil
 	| dest.Decl:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `close`, a type name cannot be used as a value")
 		return nil
 	| dest.Type.Chan() != nil:
 		c := dest.Type.Chan()
 		if !c.Send {
-			e.pushErr(fc.Args[0].Token, "closed receive-only channel")
+			e.pushErr(fc.Args[0].Token, "cannot close a receive-only channel")
 			e.pushSuggestion("send permission needed to close a channel")
 		}
 		v = buildVoidValue()
@@ -986,7 +986,7 @@ fn builtinCallerClose(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Val
 		}
 		return v
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `close`, type `@` is not a channel", dest.Type.String())
 		e.pushSuggestion("expected channel type")
 		return nil
 	}
@@ -994,12 +994,12 @@ fn builtinCallerClose(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Val
 
 fn builtinCallerReal(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "complex number is missing for real")
+		e.pushErr(fc.Token, "missing complex number argument in call to `real`")
 		e.pushSuggestion("call like; real(c)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to real")
+		e.pushErr(fc.Token, "too many arguments in call to `real`")
 		e.pushSuggestion("call like; real(c)")
 	}
 	mut c := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -1008,7 +1008,7 @@ fn builtinCallerReal(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	}
 	prim := c.Type.Prim()
 	if prim == nil || !types::IsCmplx(c.Type.Prim().Kind) {
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `real`, type `@` is not a complex number", c.Type.String())
 		e.pushSuggestion("expected complex number type")
 		return nil
 	}
@@ -1029,12 +1029,12 @@ fn builtinCallerReal(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 
 fn builtinCallerImag(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "complex number is missing for imag")
-		e.pushSuggestion("call like; real(c)")
+		e.pushErr(fc.Token, "missing complex number argument in call to `imag`")
+		e.pushSuggestion("call like; imag(c)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to imag")
+		e.pushErr(fc.Token, "too many arguments in call to `imag`")
 		e.pushSuggestion("call like; imag(c)")
 	}
 	mut c := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -1043,7 +1043,7 @@ fn builtinCallerImag(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	}
 	prim := c.Type.Prim()
 	if prim == nil || !types::IsCmplx(c.Type.Prim().Kind) {
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `imag`, type `@` is not a complex number", c.Type.String())
 		e.pushSuggestion("expected complex number type")
 		return nil
 	}
@@ -1064,17 +1064,17 @@ fn builtinCallerImag(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 
 fn builtinCallerCmplx(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "real part of the complex number is missing")
+		e.pushErr(fc.Token, "missing real and imaginary parts in call to `cmplx`")
 		e.pushSuggestion("call like; cmplx(real, imag)")
 		return nil
 	}
 	if len(fc.Args) < 2 {
-		e.pushErr(fc.Token, "real part of the complex number is missing")
+		e.pushErr(fc.Token, "missing imaginary part in call to `cmplx`")
 		e.pushSuggestion("call like; cmplx(real, imag)")
 		return nil
 	}
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to cmplx")
+		e.pushErr(fc.Token, "too many arguments in call to `cmplx`")
 		e.pushSuggestion("call like; cmplx(real, imag)")
 	}
 
@@ -1089,7 +1089,7 @@ fn builtinCallerCmplx(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 
 	rp := real.Type.Prim()
 	if rp == nil || !types::IsFloat(rp.Kind) {
-		e.pushErr(fc.Args[0].Token, "invalid expression")
+		e.pushErr(fc.Args[0].Token, "invalid first argument for `cmplx`, type `@` is not a floating-point type", real.Type.String())
 		e.pushSuggestion("expected floating-point value")
 		return nil
 	}
@@ -1102,7 +1102,7 @@ fn builtinCallerCmplx(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 
 	ip := imag.Type.Prim()
 	if ip == nil || ip.Kind != rp.Kind {
-		e.pushErr(fc.Args[1].Token, "expected "+rp.Kind+", found "+ip.String())
+		e.pushErr(fc.Args[1].Token, "invalid second argument for `cmplx`, expected "+rp.Kind+", found "+ip.String())
 		return nil
 	}
 
@@ -1124,12 +1124,12 @@ fn builtinCallerCmplx(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 
 fn builtinCallerClear(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "memory is missing to clear")
+		e.pushErr(fc.Token, "missing argument in call to `clear`")
 		e.pushSuggestion("call like; clear(m)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to clear")
+		e.pushErr(fc.Token, "too many arguments in call to `clear`")
 		e.pushSuggestion("call like; clear(m)")
 	}
 
@@ -1149,7 +1149,7 @@ fn builtinCallerClear(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Val
 		}
 		return v
 	|:
-		e.pushErr(fc.Args[0].Token, "invalid type")
+		e.pushErr(fc.Args[0].Token, "invalid argument for `clear`, expected a slice or a map")
 		e.pushSuggestion("expected slice or map")
 		return nil
 	}
@@ -1161,12 +1161,12 @@ fn builtinCallerSizeof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value 
 	}
 
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "type or expression is missing for sizeof")
+		e.pushErr(fc.Token, "missing type or expression in call to `sizeof`")
 		e.pushSuggestion("call like; sizeof(typeOrValue)")
 		return result
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to sizeof")
+		e.pushErr(fc.Token, "too many arguments in call to `sizeof`")
 		e.pushSuggestion("call like; sizeof(typeOrValue)")
 	}
 
@@ -1175,7 +1175,7 @@ fn builtinCallerSizeof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value 
 		return result
 	}
 	if !validTypeForXof(v.Type) {
-		e.pushErr(fc.Args[0].Token, "type @ is invalid for function sizeof", v.Type.String())
+		e.pushErr(fc.Args[0].Token, "type `@` is invalid for `sizeof`", v.Type.String())
 	}
 
 	result.Model = &SizeofExpr{Expr: v.Type}
@@ -1188,12 +1188,12 @@ fn builtinCallerAlignof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value
 	}
 
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "type or expression is missing for alignof")
+		e.pushErr(fc.Token, "missing type or expression in call to `alignof`")
 		e.pushSuggestion("call like; alignof(typeOrValue)")
 		return result
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to alignof")
+		e.pushErr(fc.Token, "too many arguments in call to `alignof`")
 		e.pushSuggestion("call like; alignof(typeOrValue)")
 	}
 
@@ -1202,7 +1202,7 @@ fn builtinCallerAlignof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value
 		return result
 	}
 	if !validTypeForXof(v.Type) {
-		e.pushErr(fc.Args[0].Token, "type @ is invalid for function alignof", v.Type.String())
+		e.pushErr(fc.Args[0].Token, "type `@` is invalid for `alignof`", v.Type.String())
 	}
 
 	result.Model = &AlignofExpr{Expr: v.Type}
@@ -1215,12 +1215,12 @@ fn builtinCallerOffsetof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Valu
 	}
 
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "type or expression is missing for offsetnof")
+		e.pushErr(fc.Token, "missing field expression in call to `offsetof`")
 		e.pushSuggestion("call like; offsetof(structValue.field)")
 		return result
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to offsetof")
+		e.pushErr(fc.Token, "too many arguments in call to `offsetof`")
 		e.pushSuggestion("call like; offsetof(structValue.field)")
 	}
 
@@ -1230,7 +1230,7 @@ fn builtinCallerOffsetof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Valu
 	}
 	mut s, ok := v.Model.(&StructSubIdentExpr)
 	if !ok || s.Field == nil {
-		e.pushErr(fc.Args[0].Token, "expression is not a selector expression for field")
+		e.pushErr(fc.Args[0].Token, "the argument of `offsetof` must be a selector expression that selects a struct field")
 		e.pushSuggestion("call like; offsetof(structValue.field)")
 		return result
 	}
@@ -1241,12 +1241,12 @@ fn builtinCallerOffsetof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Valu
 
 fn builtinCallerStdComptimeTypeof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "type or expression is missing for Typeof")
+		e.pushErr(fc.Token, "missing type or expression in call to `Typeof`")
 		e.pushSuggestion("call like; Typeof(typeOrValue)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to Typeof")
+		e.pushErr(fc.Token, "too many arguments in call to `Typeof`")
 		e.pushSuggestion("call like; Typeof(typeOrValue)")
 	}
 
@@ -1257,25 +1257,25 @@ fn builtinCallerStdComptimeTypeof(mut e: &eval, mut fc: &ast::CallExpr, _: &Valu
 	f := v.Type.Func()
 	if f != nil {
 		if f.IsBuiltin() {
-			e.pushErr(fc.Args[0].Token, "Typeof does not supports built-in functions")
+			e.pushErr(fc.Args[0].Token, "`Typeof` does not support built-in functions")
 			return nil
 		}
 		if len(f.Generics) != len(f.Decl.AST.Generics) {
-			e.pushErr(fc.Args[0].Token, "function has generics but not instantiated with generics")
+			e.pushErr(fc.Args[0].Token, "generic function must be instantiated with type arguments before it can be used here")
 			return nil
 		}
 	}
 	s := v.Type.Struct()
 	if s != nil && len(s.Generics) != len(s.Decl.AST.Generics) {
-		e.pushErr(fc.Args[0].Token, "structure has generics but not instantiated with generics")
+		e.pushErr(fc.Args[0].Token, "generic struct must be instantiated with type arguments before it can be used here")
 		return nil
 	}
 	if v.Type.comptime() {
-		e.pushErr(fc.Args[0].Token, "comptime::Typeof does not support type \"untyped literal\"")
+		e.pushErr(fc.Args[0].Token, "`comptime::Typeof` does not support the type of an untyped literal")
 		return nil
 	}
 	if v.untyped {
-		e.pushErr(fc.Args[0].Token, "comptime::Typeof does not support value \"untyped literal\"")
+		e.pushErr(fc.Args[0].Token, "`comptime::Typeof` does not support untyped literal values")
 		return nil
 	}
 	return buildComptimeTypeInfoData(e.s, v.Type)
@@ -1283,12 +1283,12 @@ fn builtinCallerStdComptimeTypeof(mut e: &eval, mut fc: &ast::CallExpr, _: &Valu
 
 fn builtinCallerStdComptimeValueof(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "expression is missing for Valueof")
+		e.pushErr(fc.Token, "missing expression in call to `Valueof`")
 		e.pushSuggestion("call like; Valueof(value)")
 		return nil
 	}
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to Valueof")
+		e.pushErr(fc.Token, "too many arguments in call to `Valueof`")
 		e.pushSuggestion("call like; Valueof(value)")
 	}
 	mut v := e.evalExpr(fc.Args[0], evalDefault|evalPhysicalMem|evalUnwrapUntyped)
@@ -1297,11 +1297,11 @@ fn builtinCallerStdComptimeValueof(mut e: &eval, mut fc: &ast::CallExpr, _: &Val
 	}
 	// Do not allow value if has unsupported type for type infer.
 	if !isGoodValueToInfer(v) {
-		e.pushErr(fc.Args[0].Token, "type @ is invalid for function Valueof", v.Type.String())
+		e.pushErr(fc.Args[0].Token, "type `@` is invalid for `Valueof`", v.Type.String())
 		return nil
 	}
 	if v.untyped {
-		e.pushErr(fc.Args[0].Token, "comptime::Valueof does not support value \"untyped literal\"")
+		e.pushErr(fc.Args[0].Token, "`comptime::Valueof` does not support untyped literal values")
 		return nil
 	}
 	return buildComptimeValue(v)
@@ -1309,7 +1309,7 @@ fn builtinCallerStdComptimeValueof(mut e: &eval, mut fc: &ast::CallExpr, _: &Val
 
 fn builtinCallerStdComptimeLine(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 0 {
-		e.pushErr(fc.Token, "passed more argument than expected to Line")
+		e.pushErr(fc.Token, "too many arguments in call to `Line`")
 		e.pushSuggestion("call like; Line()")
 	}
 	mut constant := constant::NewI64(i64(fc.Token.Row))
@@ -1322,7 +1322,7 @@ fn builtinCallerStdComptimeLine(mut e: &eval, mut fc: &ast::CallExpr, _: &Value)
 
 fn builtinCallerStdComptimeFile(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 0 {
-		e.pushErr(fc.Token, "passed more argument than expected to File")
+		e.pushErr(fc.Token, "too many arguments in call to `File`")
 		e.pushSuggestion("call like; File()")
 	}
 	return &Value{
@@ -1336,7 +1336,7 @@ fn builtinCallerStdComptimeFile(mut e: &eval, mut fc: &ast::CallExpr, _: &Value)
 
 fn builtinCallerStdComptimeFiles(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 0 {
-		e.pushErr(fc.Token, "passed more argument than expected to Files")
+		e.pushErr(fc.Token, "too many arguments in call to `Files`")
 		e.pushSuggestion("call like; Files()")
 	}
 	return &Value{
@@ -1350,28 +1350,28 @@ fn builtinCallerStdComptimeFiles(mut e: &eval, mut fc: &ast::CallExpr, _: &Value
 
 fn builtinCallerStdComptimeTypeAlias(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 2 {
-		e.pushErr(fc.Token, "passed more argument than expected to TypeAlias")
+		e.pushErr(fc.Token, "too many arguments in call to `TypeAlias`")
 		e.pushSuggestion("call like; TypeAlias(Name, Type)")
 		return nil
 	}
 	if len(fc.Args) == 0 {
-		e.pushErr(fc.Token, "identifier and type is missing for TypeAlias")
+		e.pushErr(fc.Token, "missing name and type in call to `TypeAlias`")
 		e.pushSuggestion("call like; TypeAlias(Name, Type)")
 		return nil
 	}
 	if len(fc.Args) == 1 {
-		e.pushErr(fc.Token, "type is missing for TypeAlias")
+		e.pushErr(fc.Token, "missing type in call to `TypeAlias`")
 		e.pushSuggestion("call like; TypeAlias(Name, Type)")
 		return nil
 	}
 	mut ie, mut ok := fc.Args[0].Data.(&ast::NameExpr)
 	if !ok {
-		e.pushErr(fc.Args[0].Token, "expected type alias name")
+		e.pushErr(fc.Args[0].Token, "expected an identifier as the type alias name")
 		return nil
 	}
 	mut sc, ok := e.lookup.(&scopeChecker)
 	if !ok {
-		e.pushErr(fc.Token, "function TypeAlias called out of scope")
+		e.pushErr(fc.Token, "`TypeAlias` can only be called in a local scope")
 		return nil
 	}
 
@@ -1406,12 +1406,12 @@ fn builtinCallerStdComptimeTypeAlias(mut e: &eval, mut fc: &ast::CallExpr, _: &V
 
 fn builtinCallerStdComptimeIncludeBytes(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to IncludeBytes")
+		e.pushErr(fc.Token, "too many arguments in call to `IncludeBytes`")
 		e.pushSuggestion("call like; IncludeBytes(Path)")
 		return nil
 	}
 	if len(fc.Args) == 0 {
-		e.pushErr(fc.Token, "identifier and type is missing for IncludeBytes")
+		e.pushErr(fc.Token, "missing path argument in call to `IncludeBytes`")
 		e.pushSuggestion("call like; IncludeBytes(Path)")
 		return nil
 	}
@@ -1420,7 +1420,7 @@ fn builtinCallerStdComptimeIncludeBytes(mut e: &eval, mut fc: &ast::CallExpr, _:
 		return nil
 	}
 	if !v.IsConst() || !v.Constant.IsString() {
-		e.pushErr(fc.Args[0].Token, "expression must be constant and string")
+		e.pushErr(fc.Args[0].Token, "the argument must be a constant string expression")
 		return nil
 	}
 	mut path := v.Constant.ReadString()
@@ -1471,12 +1471,12 @@ fn builtinCallerStdComptimeIncludeBytes(mut e: &eval, mut fc: &ast::CallExpr, _:
 
 fn builtinCallerStdComptimeIncludeString(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to IncludeString")
+		e.pushErr(fc.Token, "too many arguments in call to `IncludeString`")
 		e.pushSuggestion("call like; IncludeString(Path)")
 		return nil
 	}
 	if len(fc.Args) == 0 {
-		e.pushErr(fc.Token, "identifier and type is missing for IncludeString")
+		e.pushErr(fc.Token, "missing path argument in call to `IncludeString`")
 		e.pushSuggestion("call like; IncludeString(Path)")
 		return nil
 	}
@@ -1485,7 +1485,7 @@ fn builtinCallerStdComptimeIncludeString(mut e: &eval, mut fc: &ast::CallExpr, _
 		return nil
 	}
 	if !v.IsConst() || !v.Constant.IsString() {
-		e.pushErr(fc.Args[0].Token, "expression must be constant and string")
+		e.pushErr(fc.Args[0].Token, "the argument must be a constant string expression")
 		return nil
 	}
 	mut path := v.Constant.ReadString()
@@ -1523,12 +1523,12 @@ fn builtinCallerStdComptimeIncludeString(mut e: &eval, mut fc: &ast::CallExpr, _
 
 fn builtinCallerStdComptimeHasTag(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "passed more argument than expected to HasTag")
+		e.pushErr(fc.Token, "too many arguments in call to `HasTag`")
 		e.pushSuggestion("call like; HasTag(tag)")
 		return nil
 	}
 	if len(fc.Args) == 0 {
-		e.pushErr(fc.Token, "identifier and type is missing for HasTag")
+		e.pushErr(fc.Token, "missing tag argument in call to `HasTag`")
 		e.pushSuggestion("call like; HasTag(tag)")
 		return nil
 	}
@@ -1537,7 +1537,7 @@ fn builtinCallerStdComptimeHasTag(mut e: &eval, mut fc: &ast::CallExpr, _: &Valu
 		return nil
 	}
 	if !v.IsConst() || !v.Constant.IsString() {
-		e.pushErr(fc.Args[0].Token, "expression must be constant and string")
+		e.pushErr(fc.Args[0].Token, "the argument must be a constant string expression")
 		return nil
 	}
 	tag := v.Constant.ReadString()
@@ -1557,7 +1557,7 @@ fn builtinCallerStdIntegEmit(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value
 	}
 
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "code is missing to emit")
+		e.pushErr(fc.Token, "missing code argument in call to `Emit`")
 		e.pushSuggestion("call like; Emit(code)")
 		return nil
 	}
@@ -1568,12 +1568,12 @@ fn builtinCallerStdIntegEmit(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value
 	}
 
 	if argVal.Type.Prim() == nil || !argVal.Type.Prim().IsString() {
-		e.pushErr(fc.Args[0].Token, "mismatched types: @ and @", argVal.Type.String(), primString.String())
+		e.pushErr(fc.Args[0].Token, "mismatched types: `@` and `@`", argVal.Type.String(), primString.String())
 		return nil
 	}
 
 	if !argVal.IsConst() || !argVal.Constant.IsString() {
-		e.pushErr(fc.Args[0].Token, "expression must be constant and string")
+		e.pushErr(fc.Args[0].Token, "the argument must be a constant string expression")
 		return nil
 	}
 
@@ -1609,7 +1609,7 @@ fn builtinCallerStdIntegEmit(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value
 
 fn builtinCallerStdSysAddrcall(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
 	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "function address is missing to addrcall")
+		e.pushErr(fc.Token, "missing function address in call to `Addrcall`")
 		e.pushSuggestion("call like; Addrcall(addr, ...)")
 		return nil
 	}
@@ -1646,7 +1646,7 @@ fn builtinCallerStdSysAddrcall(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Val
 				return nil
 			}
 			if argVal.IsVoid() || argVal.IsNil() {
-				e.pushErr(arg.Token, "type @ does not supported as argument by Addrcall", argVal.Type.String())
+				e.pushErr(arg.Token, "type `@` is not supported as an argument of `Addrcall`", argVal.Type.String())
 			}
 			model.Args = append(model.Args, argVal)
 		}

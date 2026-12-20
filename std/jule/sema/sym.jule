@@ -323,7 +323,7 @@ impl symBuilder {
 			// For the local packages, the root package needs a module.
 			mut mod := self.importer.GetMod()
 			if mod == nil {
-				self.pushErr(decl.Path, "module not found")
+				self.pushErr(decl.Path, "module not found, importing a local package requires a module")
 				self.pushSuggestion(`run "julec mod init <modulename>" to initialize a module in the current directory`)
 				return false, ""
 			}
@@ -422,7 +422,7 @@ impl symBuilder {
 			return true
 		}
 		self.pushErr(pkg.Decl.Token, "package @ is already imported", pkg.LinkPath)
-		self.pushSuggestion("remove duplicate use declarations for to the same package")
+		self.pushSuggestion("remove the duplicate use declarations of the same package")
 		return false
 	}
 
@@ -452,7 +452,7 @@ impl symBuilder {
 			if isImplicitImport(imp) {
 				self.pushErrFlat("you cannot compile this path directly: @", imp.LinkPath)
 			} else {
-				self.pushErr(decl.Token, "package @ cannot refer to itself", imp.LinkPath)
+				self.pushErr(decl.Token, "package `@` cannot import itself", imp.LinkPath)
 			}
 			return false
 		}
@@ -488,19 +488,19 @@ impl symBuilder {
 			// "internal" or "internal/" ?
 			if len(path)-len(InternalName) == 0 ||
 				strings::HasPrefix(path, InternalName+jule::ImportPathSep) {
-				self.pushErr(decl.Token, "internal packages cannot be accessed")
+				self.pushErr(decl.Token, "internal packages cannot be imported from another module")
 			}
 			return
 		}
 		// "/internal" ?
 		if path[i-1:] == jule::ImportPathSep+InternalName {
-			self.pushErr(decl.Token, "internal packages cannot be accessed")
+			self.pushErr(decl.Token, "internal packages cannot be imported from another module")
 			return
 		}
 		// "/internal/" ?
 		n := i + len(InternalName) + 1
 		if n < len(path) && path[i-1:n] == jule::ImportPathSep+InternalName+jule::ImportPathSep {
-			self.pushErr(decl.Token, "internal packages cannot be accessed")
+			self.pushErr(decl.Token, "internal packages cannot be imported from another module")
 			return
 		}
 	}
@@ -711,7 +711,7 @@ impl symBuilder {
 
 	fn pushDirectivePass(mut *self, mut d: &ast::Directive) {
 		if len(d.Args) == 0 {
-			self.pushErr(d.Tag, "expected argument")
+			self.pushErr(d.Tag, "missing argument for the `#pass` directive")
 			self.pushSuggestion(`use like; #pass "-arg"`)
 			return
 		}
@@ -719,7 +719,7 @@ impl symBuilder {
 		mut args := make([]string, len(d.Args))
 		for i, arg in d.Args {
 			if arg.ID != token::STRING || arg.Kind[0] != '"' {
-				self.pushErr(arg, "argument expected as a string literal")
+				self.pushErr(arg, "arguments of the `#pass` directive must be string literals")
 				self.pushSuggestion(`use like; #pass "-arg"`)
 				return
 			}

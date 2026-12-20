@@ -623,7 +623,7 @@ impl scopeChecker {
 		}
 
 		if !jule::IsBlank(v.AST.Name) && self.isDuplicatedName(uintptr(v), v.AST.Name) {
-			self.s.pushErr(v.AST.Token, "identifier @ is duplicated in this scope", v.AST.Name)
+			self.s.pushErr(v.AST.Token, "identifier `@` is already defined in this scope", v.AST.Name)
 			self.stop()
 			return
 		}
@@ -672,7 +672,7 @@ impl scopeChecker {
 
 	fn checkTypeAlias(mut &self, mut ta: &TypeAlias) {
 		if self.isDuplicatedName(uintptr(ta), ta.AST.Name) {
-			self.s.pushErr(ta.AST.Token, "identifier @ is duplicated in this scope", ta.AST.Name)
+			self.s.pushErr(ta.AST.Token, "identifier `@` is already defined in this scope", ta.AST.Name)
 			self.stop()
 			return
 		}
@@ -756,7 +756,7 @@ impl scopeChecker {
 		| &ChanSend:
 			self.scope.Stmts = append(self.scope.Stmts, v)
 		|:
-			self.s.pushErr(expr.Token, "invalid expression as a statement")
+			self.s.pushErr(expr.Token, "this expression cannot be used as a statement, only function calls and channel send or receive expressions can")
 		}
 	}
 
@@ -770,7 +770,7 @@ impl scopeChecker {
 
 		mut prim := v.Type.Prim()
 		if prim == nil || !prim.IsBool() {
-			self.s.pushErr(i.X.Token, "if statement expressions must be boolean")
+			self.s.pushErr(i.X.Token, "`if` condition must be of boolean type, found type `@`", v.Type.String())
 			return nil
 		}
 
@@ -847,12 +847,12 @@ impl scopeChecker {
 
 			prim := v.Type.Prim()
 			if prim == nil {
-				self.s.pushErr(it.Token, "while iteration expression must be boolean")
+				self.s.pushErr(it.Token, "iteration condition must be of boolean type, found type `@`", v.Type.String())
 				return
 			}
 
 			if !prim.IsBool() {
-				self.s.pushErr(it.Token, "while iteration expression must be boolean")
+				self.s.pushErr(it.Token, "iteration condition must be of boolean type, found type `@`", v.Type.String())
 				return
 			}
 
@@ -861,7 +861,7 @@ impl scopeChecker {
 
 		if wh.IsWhileNext() {
 			if !isValidStmtForNext(wh.Next) {
-				self.s.pushErr(wh.NextToken, "invalid statement for while-next")
+				self.s.pushErr(wh.NextToken, "invalid next statement in iteration, expected an assignment, a postfix statement, or a function call")
 				return
 			}
 
@@ -871,7 +871,7 @@ impl scopeChecker {
 				mut st := self.scope.Stmts[n]
 				self.scope.Stmts = self.scope.Stmts[:n] // Remove trailing statements.
 				if !isValidStmtForNext2(st) {
-					self.s.pushErr(wh.NextToken, "invalid statement for while-next")
+					self.s.pushErr(wh.NextToken, "invalid next statement in iteration, expected an assignment, a postfix statement, or a function call")
 				}
 				kind.Next = st
 			}
@@ -881,12 +881,12 @@ impl scopeChecker {
 	fn checkComptimeRangeIter(mut &self, mut it: &ast::Iter, mut kind: &RangeIter, mut v: &Value) {
 		if kind.KeyA != nil {
 			if !self.s.isFlag(Shadowing) && self.isDuplicatedName(0, kind.KeyA.AST.Name) {
-				self.s.pushErr(kind.KeyA.AST.Token, "identifier @ is duplicated in this scope", kind.KeyA.AST.Name)
+				self.s.pushErr(kind.KeyA.AST.Token, "identifier `@` is already defined in this scope", kind.KeyA.AST.Name)
 			}
 		}
 		if kind.KeyB != nil {
 			if !self.s.isFlag(Shadowing) && self.isDuplicatedName(0, kind.KeyB.AST.Name) {
-				self.s.pushErr(kind.KeyB.AST.Token, "identifier @ is duplicated in this scope", kind.KeyB.AST.Name)
+				self.s.pushErr(kind.KeyB.AST.Token, "identifier `@` is already defined in this scope", kind.KeyB.AST.Name)
 			}
 		}
 
@@ -981,7 +981,7 @@ impl scopeChecker {
 
 		if kind.KeyA != nil {
 			if !self.s.isFlag(Shadowing) && self.isDuplicatedName(0, kind.KeyA.AST.Name) {
-				self.s.pushErr(kind.KeyA.AST.Token, "identifier @ is duplicated in this scope", kind.KeyA.AST.Name)
+				self.s.pushErr(kind.KeyA.AST.Token, "identifier `@` is already defined in this scope", kind.KeyA.AST.Name)
 			}
 			kind.KeyA.Scope = scope
 			ssc.table.Vars = append(ssc.table.Vars, kind.KeyA)
@@ -989,7 +989,7 @@ impl scopeChecker {
 
 		if kind.KeyB != nil {
 			if !self.s.isFlag(Shadowing) && self.isDuplicatedName(0, kind.KeyB.AST.Name) {
-				self.s.pushErr(kind.KeyB.AST.Token, "identifier @ is duplicated in this scope", kind.KeyB.AST.Name)
+				self.s.pushErr(kind.KeyB.AST.Token, "identifier `@` is already defined in this scope", kind.KeyB.AST.Name)
 			}
 			kind.KeyB.Scope = scope
 			ssc.table.Vars = append(ssc.table.Vars, kind.KeyB)
@@ -1066,7 +1066,7 @@ impl scopeChecker {
 
 	fn checkContValidScope(mut &self, c: &ast::Continue): &Continue {
 		if self.isDeferred() {
-			self.s.pushErr(c.Token, "continue keyword cannot be used out of iteration scopes")
+			self.s.pushErr(c.Token, "`continue` can only be used inside an iteration")
 			return nil
 		}
 
@@ -1084,7 +1084,7 @@ impl scopeChecker {
 			return &Continue{It: scope.it}
 		}
 
-		self.s.pushErr(c.Token, "continue keyword cannot be used out of iteration scopes")
+		self.s.pushErr(c.Token, "`continue` can only be used inside an iteration")
 		return nil
 	}
 
@@ -1104,13 +1104,13 @@ impl scopeChecker {
 			label.used = true
 
 			if label.node.Index+1 >= len(label.node.Scope.Stmts) {
-				self.s.pushErr(c.Label, "invalid label to continue", c.Label.Kind)
+				self.s.pushErr(c.Label, "label `@` is not followed by a statement, it cannot be used with `continue`", c.Label.Kind)
 				return
 			}
 
 			i := label.node.Index + 1
 			if i >= len(label.node.Scope.Stmts) {
-				self.s.pushErr(c.Label, "invalid label to continue")
+				self.s.pushErr(c.Label, "invalid label to continue, the label is not followed by a statement")
 			} else {
 				mut st := label.node.Scope.Stmts[i]
 				match type st {
@@ -1121,14 +1121,14 @@ impl scopeChecker {
 				| &WhileIter:
 					cont.It = uintptr(st.(&WhileIter))
 				|:
-					self.s.pushErr(c.Label, "invalid label to continue", c.Label.Kind)
+					self.s.pushErr(c.Label, "label `@` must be followed by an iteration to be used with `continue`", c.Label.Kind)
 				}
 			}
 		}
 
 		if cont.It != 0 {
 			if !self.checkValidContLabel(cont.It) {
-				self.s.pushErr(c.Label, "invalid label to continue", c.Label.Kind)
+				self.s.pushErr(c.Label, "label `@` does not label an iteration that encloses this `continue`", c.Label.Kind)
 			}
 		}
 
@@ -1137,7 +1137,7 @@ impl scopeChecker {
 
 	fn checkLabel(mut &self, mut l: &ast::Label) {
 		if self.findLabel(l.Name) != nil {
-			self.s.pushErr(l.Token, "label is already exist: "+conv::Quote(l.Name))
+			self.s.pushErr(l.Token, "label `@` is already defined", l.Name)
 			return
 		}
 
@@ -1167,7 +1167,7 @@ impl scopeChecker {
 
 	fn checkPostfix(mut &self, mut a: &ast::Assign) {
 		if len(a.X) > 1 {
-			self.s.pushErr(a.Op, "invalid syntax")
+			self.s.pushErr(a.Op, "postfix operator `@` cannot be used with multiple assignment targets", a.Op.Kind)
 			return
 		}
 
@@ -1184,18 +1184,18 @@ impl scopeChecker {
 
 		if v.Type.Ptr() != nil {
 			if isRef(v) {
-				self.s.pushErr(a.Op, "postfix operator are not supported by the reference pointer type @", v.Type.String())
+				self.s.pushErr(a.Op, "postfix operators are not supported by the reference pointer type `@`", v.Type.String())
 				return
 			} else {
 				mut ptr := v.Type.Ptr()
 				if ptr.IsUnsafe() {
-					self.s.pushErr(a.Op, "operator @ is not defined for type @", a.Op.Kind, v.Type.String())
+					self.s.pushErr(a.Op, "operator `@` is not defined for type `@`", a.Op.Kind, v.Type.String())
 					return
 				}
 			}
 		} else {
 			if v.Type.Prim() == nil || !types::IsNum(v.Type.Prim().Kind) {
-				self.s.pushErr(a.Op, "operator @ is not defined for type @", a.Op.Kind, v.Type.String())
+				self.s.pushErr(a.Op, "operator `@` is not defined for type `@`", a.Op.Kind, v.Type.String())
 				return
 			}
 		}
@@ -1277,10 +1277,10 @@ impl scopeChecker {
 
 		if l == nil {
 			if r.Type.Void() {
-				self.s.pushErr(a.Y.Token, "invalid expression")
+				self.s.pushErr(a.Y.Token, "invalid expression, it has no value (type `void`)")
 			}
 			if a.Op.ID != token::ASSIGN {
-				self.s.pushErr(a.Op, "expected assign (=) statement")
+				self.s.pushErr(a.Op, "expected the `=` operator, found `@`", a.Op.Kind)
 			}
 			self.scope.Stmts = append(self.scope.Stmts, r)
 			return
@@ -1327,7 +1327,7 @@ impl scopeChecker {
 		mut lexpr: &ast::AssignLeft, mut l: &Value, mut r: exprPart, strict: bool) {
 		if lexpr.Flags&ast::F_REFERENCE == 0 && jule::IsBlank(lexpr.Name) {
 			if r.data.Type.Void() {
-				self.s.pushErr(a.Y.Token, "invalid expression")
+				self.s.pushErr(a.Y.Token, "invalid expression, it has no value (type `void`)")
 				self.s.pushSuggestion("expected value, found void type")
 			}
 			stmt.Left = append(stmt.Left, nil)
@@ -1341,18 +1341,18 @@ impl scopeChecker {
 				}
 			|:
 				if lexpr.Flags&(ast::F_MUTABLE|ast::F_REFERENCE) != 0 {
-					self.s.pushErr(lexpr.Token, "invalid syntax")
+					self.s.pushErr(lexpr.Token, "`mut` and `&` can only be applied to a plain identifier in a `:=` declaration")
 					return
 				}
 				goto norm
 			}
 			if self.isDuplicatedName(0, lexpr.Name) {
-				self.s.pushErr(lexpr.Token, "identifier @ is duplicated in this scope", lexpr.Name)
+				self.s.pushErr(lexpr.Token, "identifier `@` is already defined in this scope", lexpr.Name)
 				self.stop()
 				return
 			}
 			if jule::IsBlank(lexpr.Name) {
-				self.s.pushErr(lexpr.Token, "blank identifier cannot be used as an identifier for this declaration")
+				self.s.pushErr(lexpr.Token, "the blank identifier `_` cannot be used as the name of this declaration")
 			}
 
 			// Add new variable declaration statement.
@@ -1380,7 +1380,7 @@ impl scopeChecker {
 		}
 	norm:
 		if lexpr.Flags&(ast::F_MUTABLE|ast::F_REFERENCE) != 0 {
-			self.s.pushErr(lexpr.Token, "identifier @ is duplicated in this scope", lexpr.Name)
+			self.s.pushErr(lexpr.Token, "identifier `@` is already defined in this scope", lexpr.Name)
 		}
 
 		if !checkAssign(self.s, l, r.data, lexpr.Token) {
@@ -1493,7 +1493,7 @@ impl scopeChecker {
 
 	fn checkMultiAssign(mut &self, mut a: &ast::Assign) {
 		if a.Op.ID != token::ASSIGN && a.Op.ID != token::DEFINE {
-			self.s.pushErr(a.Op, "expected assign (=) or define (:=) statement")
+			self.s.pushErr(a.Op, "expected the `=` or `:=` operator for a multiple assignment, found `@`", a.Op.Kind)
 			return
 		}
 
@@ -1561,10 +1561,10 @@ impl scopeChecker {
 
 		match {
 		| len(a.X) > len(right):
-			self.s.pushErr(a.Op, "passed identifiers more than expected, expected @, passed @", len(right), conv::Itoa(len(a.X)))
+			self.s.pushErr(a.Op, "too many identifiers for the assignment: expected @, found @", len(right), conv::Itoa(len(a.X)))
 			return
 		| len(a.X) < len(right):
-			self.s.pushErr(a.Op, "passed identifiers less than expected, expected @, passed @", len(right), conv::Itoa(len(a.X)))
+			self.s.pushErr(a.Op, "too few identifiers for the assignment: expected @, found @", len(right), conv::Itoa(len(a.X)))
 			return
 		}
 
@@ -1639,7 +1639,7 @@ impl scopeChecker {
 				if ok {
 					v = eval.evalEnumStatic(enm, name.Token)
 				} else {
-					self.s.pushErr(e.Token, "invalid expression")
+					self.s.pushErr(e.Token, "invalid case expression for an enum match, expected an enum item name")
 					self.s.pushSuggestion("use field names directly to match enum")
 				}
 			}
@@ -1653,7 +1653,7 @@ impl scopeChecker {
 				// So, v is should be type declaration already.
 				case.Exprs = append(case.Exprs, v)
 				if countMatchType(m, v.Type, 2) > 1 {
-					self.s.pushErr(e.Token, "type @ is already matched", v.Type.String())
+					self.s.pushErr(e.Token, "type `@` is already matched in this `match` statement", v.Type.String())
 				}
 				if m.Flags&F_CONST != 0 {
 					constMatched = constMatched || expr.Type.Equal(v.Type)
@@ -1676,7 +1676,7 @@ impl scopeChecker {
 
 			if m.Flags&F_CONST != 0 {
 				if !v.IsConst() && v.Type.comptimeTypeInfo() == nil {
-					self.s.pushErr(e.Token, "expression must be constant")
+					self.s.pushErr(e.Token, "case expression must be a constant expression")
 					self.s.pushSuggestion("comptime-matching requires constant expression")
 					continue
 				}
@@ -1695,7 +1695,7 @@ impl scopeChecker {
 			if enm != nil {
 				name := e.Data.(&ast::NameExpr)
 				if countMatchEnum(astm, name.Name, 2) > 1 {
-					self.s.pushErr(e.Token, "field @ is already matched", conv::Quote(name.Name))
+					self.s.pushErr(e.Token, "enum item `@` is already matched in this `match` statement", name.Name)
 				}
 			}
 			if m.Flags&F_CONST == 0 ||
@@ -1955,12 +1955,12 @@ impl scopeChecker {
 
 		if m.Flags&ast::F_CONST != 0 {
 			if !canComptimeMatch(v) {
-				self.s.pushErr(m.X.Token, "expression must be constant")
+				self.s.pushErr(m.X.Token, "case expression must be a constant expression")
 				self.s.pushSuggestion("comptime-matching requires constant expression")
 				return
 			}
 		} else if v.Type.comptime() {
-			self.s.pushErr(m.X.Token, "expression must be constant")
+			self.s.pushErr(m.X.Token, "case expression must be a constant expression")
 			self.s.pushSuggestion("comptime-matching requires constant expression")
 			return
 		}
@@ -2130,7 +2130,7 @@ impl scopeChecker {
 		if self.cse == 0 ||
 			len(self.scope.Stmts)+1 < len(self.scope.Stmts) ||
 			self.isDeferred() {
-			self.s.pushErr(f.Token, "fall keyword can only be used at end of case scopes")
+			self.s.pushErr(f.Token, "`fall` can only be used at the end of a case scope")
 			return
 		}
 
@@ -2138,15 +2138,15 @@ impl scopeChecker {
 		match type unsafe { case.Owner } {
 		| &Match:
 			if unsafe { case.Owner.(&Match).Flags&F_CONST != 0 } {
-				self.s.pushErr(f.Token, "fall statement is not allowed for comptime-matching")
+				self.s.pushErr(f.Token, "`fall` is not allowed in comptime matching")
 				return
 			}
 		| &Select:
-			self.s.pushErr(f.Token, "fall statement is not allowed for select statements")
+			self.s.pushErr(f.Token, "`fall` is not allowed in `select` statements")
 			return
 		}
 		if unsafe { case.Next } == nil {
-			self.s.pushErr(f.Token, "fall statement cannot be used in the final case")
+			self.s.pushErr(f.Token, "`fall` cannot be used in the final case")
 			return
 		}
 
@@ -2168,20 +2168,20 @@ impl scopeChecker {
 
 		mut label := findLabelParent(b.Label.Kind, self.parent)
 		if label == nil {
-			self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+			self.s.pushErr(b.Label, "undefined label: "+conv::Quote(b.Label.Kind))
 			return nil
 		}
 
 		label.used = true
 
 		if label.node.Index+1 >= len(label.node.Scope.Stmts) {
-			self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+			self.s.pushErr(b.Label, "label `@` is not followed by a statement, it cannot be used with `break`", b.Label.Kind)
 			return nil
 		}
 
 		i := label.node.Index + 1
 		if i >= len(label.node.Scope.Stmts) {
-			self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+			self.s.pushErr(b.Label, "label `@` is not followed by a statement, it cannot be used with `break`", b.Label.Kind)
 		} else {
 			mut st := label.node.Scope.Stmts[i]
 			match type st {
@@ -2196,25 +2196,25 @@ impl scopeChecker {
 			| &Select:
 				brk.Select = uintptr(st.(&Select))
 			|:
-				self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+				self.s.pushErr(b.Label, "label `@` must be followed by an iteration, `match` or `select` statement to be used with `break`", b.Label.Kind)
 			}
 		}
 
 		if brk.It != 0 {
 			if !self.checkValidBreakLabel(brk.It) {
-				self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+				self.s.pushErr(b.Label, "label `@` does not label an iteration that encloses this `break`", b.Label.Kind)
 			}
 		}
 
 		if brk.Match != 0 {
 			if !self.checkValidBreakLabel(brk.Match) {
-				self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+				self.s.pushErr(b.Label, "label `@` does not label a `match` statement that encloses this `break`", b.Label.Kind)
 			}
 		}
 
 		if brk.Select != 0 {
 			if !self.checkValidBreakLabel(brk.Select) {
-				self.s.pushErr(b.Label, "invalid label to break: "+conv::Quote(b.Label.Kind))
+				self.s.pushErr(b.Label, "label `@` does not label a `select` statement that encloses this `break`", b.Label.Kind)
 			}
 		}
 
@@ -2223,7 +2223,7 @@ impl scopeChecker {
 
 	fn checkPlainBreak(mut &self, b: &ast::Break): &Break {
 		if self.isDeferred() {
-			self.s.pushErr(b.Token, "break keyword cannot be used out of iteration or match statement scopes")
+			self.s.pushErr(b.Token, "`break` can only be used inside an iteration or match statement")
 			return nil
 		}
 
@@ -2240,7 +2240,7 @@ impl scopeChecker {
 			return &Break{Match: owner}
 		}
 
-		self.s.pushErr(b.Token, "break keyword cannot be used out of iteration or match statement scopes")
+		self.s.pushErr(b.Token, "`break` can only be used inside an iteration or match statement")
 		return nil
 	}
 
@@ -2279,23 +2279,23 @@ impl scopeChecker {
 
 	fn checkReturn(mut &self, mut r: &ast::Return) {
 		if self.isDeferred() {
-			self.s.pushErr(r.Token, "return statement is not allowed in deferred scope")
+			self.s.pushErr(r.Token, "`return` is not allowed in a deferred scope")
 		}
 		self.checkReturn2(r.Token, r.X)
 	}
 
 	fn checkUseExpr(mut &self, ue: &ast::UseExpr) {
 		if self.result == nil {
-			self.s.pushErr(ue.Token, "use expression is not allowed out of error handler scope")
+			self.s.pushErr(ue.Token, "`use` expression is not allowed outside of an error handler scope")
 			return
 		}
 
 		if self.isDeferred() {
-			self.s.pushErr(ue.Token, "use expression is not allowed in deferred scope")
+			self.s.pushErr(ue.Token, "`use` expression is not allowed in a deferred scope")
 		}
 
 		if self.i+1 < len(self.tree.Stmts) {
-			self.s.pushErr(ue.Token, "use expression must be the last statement of the scope")
+			self.s.pushErr(ue.Token, "`use` expression must be the last statement of the scope")
 		}
 		// Validated at end of scope's analysis.
 	}
@@ -2306,7 +2306,7 @@ impl scopeChecker {
 			return
 		}
 		if expr.IsNil() {
-			self.s.pushErr(t.Token, "throw statements does not supports nil literal as error")
+			self.s.pushErr(t.Token, "`throw` does not support the `nil` literal as an error")
 		}
 
 		const Reference = false
@@ -2322,13 +2322,13 @@ impl scopeChecker {
 		}
 
 		if self.isDeferred() {
-			self.s.pushErr(t.Token, "throw statements are not allowed in deferred scope")
+			self.s.pushErr(t.Token, "`throw` is not allowed in a deferred scope")
 			return
 		}
 
 		mut root := self.getRoot()
 		if root.owner.Decl.AST.Flags&ast::F_FALLIBLE == 0 {
-			self.s.pushErr(t.Token, "throw statements are not allowed in non-fallible scopes")
+			self.s.pushErr(t.Token, "`throw` is not allowed in a non-fallible function")
 		}
 
 		applyImplicitCast(self.s, primAny, expr, t.Token, self.getOwnerRefers())
@@ -2528,7 +2528,7 @@ impl scopeChecker {
 			// we have to use parent scope of gtsc.
 			// See documentation about getting parent scope of goto.
 			if gtsc.Parent != label.node.Scope {
-				self.s.pushErr(gt.Token, "goto jumps into scope")
+				self.s.pushErr(gt.Token, "`goto` cannot jump into a nested scope")
 				return
 			}
 			// Scopes are same and label at above, so it is safe.
@@ -2550,7 +2550,7 @@ impl scopeChecker {
 			// Label owned by a more deepter child scope than goto's scope or equal.
 			// But scopes are not equal, so equal case does not works.
 			// In final case; goto jumps into scope, which is not allowed.
-			self.s.pushErr(gt.Token, "goto jumps into scope")
+			self.s.pushErr(gt.Token, "`goto` cannot jump into a nested scope")
 			return
 		}
 		gt.Direction = DOWN
@@ -2561,7 +2561,7 @@ impl scopeChecker {
 			for i >= n; i-- {
 				mut stmt := s.Stmts[i]
 				if stmtIsDef(stmt) {
-					self.s.pushErr(gt.Token, "goto @ jumps over declaration(s)", conv::Quote(gt.Name))
+					self.s.pushErr(gt.Token, "`goto` to label `@` jumps over variable declaration(s)", gt.Name)
 					return
 				}
 			}
@@ -2837,7 +2837,7 @@ fn checkAssignMut(mut s: &sema, left: &Value, mut right: &Value, op: &token::Tok
 		s.pushErr(op, "cannot assign to immutable memory")
 		return false
 	| right != nil && !right.Mutable && !right.IsConst() && right.Type.Mutable():
-		s.pushErr(op, "immutable data cannot be assigned to a mutable memory because of type @, which is mutable", right.Type.String())
+		s.pushErr(op, "immutable data of mutable type `@` cannot be assigned to mutable memory", right.Type.String())
 		return false
 	|:
 		return true
@@ -2892,7 +2892,7 @@ fn checkAssign(mut s: &sema, mut left: &Value, mut right: &Value, op: &token::To
 			fall
 		|:
 			// Default case.
-			s.pushErr(op, "assignment required lvalue")
+			s.pushErr(op, "the left side of an assignment must be an assignable value (lvalue)")
 			return false
 		}
 	}
