@@ -2647,9 +2647,36 @@ fn sbtoa(b: byte): string {
 	}
 }
 
+// Writes the sbtoa form of b to s.
+// It writes exactly the same bytes as the sbtoa function returns,
+// but it does not allocate temporary strings.
+fn writeSbtoa(mut &s: *strings::Builder, b: byte) {
+	if b == 0 {
+		s.WriteString("\\000")!
+		return
+	}
+	if b < utf8::RuneSelf { // ASCII, fast way.
+		seq := decomposeCommonEsq(b)
+		if seq != "" {
+			s.WriteString(seq)!
+			return
+		}
+		if 32 <= b && b <= 126 {
+			s.WriteByte(b)!
+			return
+		}
+	}
+	// Octal escape sequence, always three digits.
+	s.WriteByte('\\')!
+	s.WriteByte('0' + (b >> 6))!
+	s.WriteByte('0' + ((b >> 3) & 7))!
+	s.WriteByte('0' + (b & 7))!
+}
+
 fn cstrBytes(mut &s: *strings::Builder, ctx: string) {
-	for _, b in []byte(ctx) {
-		s.WriteString(sbtoa(b))!
+	mut i := 0
+	for i < len(ctx); i++ {
+		writeSbtoa(s, ctx[i])
 	}
 }
 
