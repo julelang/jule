@@ -306,7 +306,7 @@ struct commonSemaMeta {
 	errors:            []log::Log   // Common error logs.
 	gstructs:          []&StructIns // Generic structs waiting to be checked.
 	comptimeTypeInfos: []&comptimeTypeInfo
-	refcache:          []&ReferenceStack
+	refcache:          []&ReferenceStack    // Set of the checked reference stacks.
 	runtime:           &ImportInfo          // Implicitly imported "std/runtime" package.
 	mrc:               missingReturnChecker // General missing return statement checker.
 	flags:             int                  // General flags.
@@ -353,6 +353,7 @@ struct sema {
 	importer: Importer
 	flags:    int
 	step:     int
+	names:    nameIndex // Lookup index of the symbols of the files.
 }
 
 impl Lookup for sema {
@@ -374,7 +375,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindVar(mut *self, name: string, _extern: bool): &Var {
 		// Lookup package files.
-		mut v := findVarInPackage(self.files, name, _extern)
+		mut v := findVarInPackage(self.files, &self.names, name, _extern)
 		if v != nil {
 			return v
 		}
@@ -389,7 +390,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindTypeAlias(mut *self, name: string, _extern: bool): &TypeAlias {
 		// Lookup package files.
-		mut ta := findTypeAliasInPackage(self.files, name, _extern)
+		mut ta := findTypeAliasInPackage(self.files, &self.names, name, _extern)
 		if ta != nil {
 			return ta
 		}
@@ -404,7 +405,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindStruct(mut *self, name: string, _extern: bool): &Struct {
 		// Lookup package files.
-		mut s := findStructInPackage(self.files, name, _extern)
+		mut s := findStructInPackage(self.files, &self.names, name, _extern)
 		if s != nil {
 			return s
 		}
@@ -419,7 +420,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindFunc(mut *self, name: string, _extern: bool): &Func {
 		// Lookup package files.
-		mut f := findFuncInPackage(self.files, name, _extern)
+		mut f := findFuncInPackage(self.files, &self.names, name, _extern)
 		if f != nil {
 			return f
 		}
@@ -434,7 +435,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindTrait(mut *self, name: string): &Trait {
 		// Lookup package files.
-		mut t := findTraitInPackage(self.files, name)
+		mut t := findTraitInPackage(self.files, &self.names, name)
 		if t != nil {
 			return t
 		}
@@ -449,7 +450,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindEnum(mut *self, name: string): &Enum {
 		// Lookup package files.
-		mut e := findEnumInPackage(self.files, name)
+		mut e := findEnumInPackage(self.files, &self.names, name)
 		if e != nil {
 			return e
 		}
@@ -464,7 +465,7 @@ impl Lookup for sema {
 	//	- Current file's public denifes of imported packages.
 	fn FindTypeEnum(mut *self, name: string): &TypeEnum {
 		// Lookup package files.
-		mut e := findTypeEnumInPackage(self.files, name)
+		mut e := findTypeEnumInPackage(self.files, &self.names, name)
 		if e != nil {
 			return e
 		}
@@ -533,13 +534,12 @@ impl sema {
 	// Reports this identifier duplicated in package's global scope.
 	// The "itself" parameter represents address of exception identifier.
 	// If founded identifier address equals to "itself", will be skipped.
-	fn isDuplicatedName(*self, itself: uintptr, name: string, _extern: bool): bool {
-		for _, f in self.files {
-			if f.isDuplicatedName(itself, name, _extern) {
-				return true
-			}
+	fn isDuplicatedName(mut *self, itself: uintptr, name: string, _extern: bool): bool {
+		mut c := self.names.get(self.files, name)
+		if c == nil {
+			return false
 		}
-		return false
+		return c.isDuplicated(itself, name, _extern)
 	}
 
 	fn checkDirectives(mut &self, mut d: []&ast::Directive, mut o: any) {
@@ -663,6 +663,8 @@ impl sema {
 		mut semas := make([]&sema, len(imports))
 		for (i, mut imp) in imports {
 			if !imp.Extern {
+				// Symbol tables of the imported packages are complete.
+				imp.Package.names.seal()
 				mut sema := &sema{
 					files:    imp.Package.Files,
 					flags:    self.flags,
@@ -3232,6 +3234,9 @@ impl sema {
 	}
 
 	fn check(mut &self) {
+		// The symbol tables of the files are complete, and they are not
+		// modified during the analysis, so the name index can be used.
+		self.names.seal()
 		self.checkImports()
 		if len(self.meta.errors) > 0 {
 			return

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
+use "std/jule/ast"
 use "std/jule/build"
 use "std/os/filepath"
 use "std/strings"
@@ -10,6 +11,8 @@ use "std/strings"
 struct Package {
 	// Symbol table for each package's file.
 	Files: []&SymTab
+
+	names: nameIndex // Lookup index of the symbols of the Files.
 }
 
 impl Lookup for Package {
@@ -19,43 +22,43 @@ impl Lookup for Package {
 	// Returns variable by identifier and external state.
 	// Returns nil if not exist any variable in this identifier.
 	fn FindVar(mut *self, name: string, _extern: bool): &Var {
-		return findVarInPackage(self.Files, name, _extern)
+		return findVarInPackage(self.Files, &self.names, name, _extern)
 	}
 
 	// Returns type alias by identifier and external state.
 	// Returns nil if not exist any type alias in this identifier.
 	fn FindTypeAlias(mut *self, name: string, _extern: bool): &TypeAlias {
-		return findTypeAliasInPackage(self.Files, name, _extern)
+		return findTypeAliasInPackage(self.Files, &self.names, name, _extern)
 	}
 
 	// Returns struct by identifier and external state.
 	// Returns nil if not exist any struct in this identifier.
 	fn FindStruct(mut *self, name: string, _extern: bool): &Struct {
-		return findStructInPackage(self.Files, name, _extern)
+		return findStructInPackage(self.Files, &self.names, name, _extern)
 	}
 
 	// Returns function by identifier and external state.
 	// Returns nil if not exist any function in this identifier.
 	fn FindFunc(mut *self, name: string, _extern: bool): &Func {
-		return findFuncInPackage(self.Files, name, _extern)
+		return findFuncInPackage(self.Files, &self.names, name, _extern)
 	}
 
 	// Returns trait by identifier.
 	// Returns nil if not exist any trait in this identifier.
 	fn FindTrait(mut *self, name: string): &Trait {
-		return findTraitInPackage(self.Files, name)
+		return findTraitInPackage(self.Files, &self.names, name)
 	}
 
 	// Returns enum by identifier.
 	// Returns nil if not exist any enum in this identifier.
 	fn FindEnum(mut *self, name: string): &Enum {
-		return findEnumInPackage(self.Files, name)
+		return findEnumInPackage(self.Files, &self.names, name)
 	}
 
 	// Returns type enum by identifier.
 	// Returns nil if not exist any type enum in this identifier.
 	fn FindTypeEnum(mut *self, name: string): &TypeEnum {
-		return findTypeEnumInPackage(self.Files, name)
+		return findTypeEnumInPackage(self.Files, &self.names, name)
 	}
 }
 
@@ -81,11 +84,24 @@ fn findVarFileInPackage(mut files: []&SymTab, v: &Var): &SymTab {
 
 // Returns variable by identifier and external state.
 // Returns nil if not exist any variable in this identifier.
-fn findVarInPackage(mut files: []&SymTab, name: string, _extern: bool): &Var {
-	for (_, mut f) in files {
-		mut v := f.FindVar(name, _extern)
-		if v != nil {
-			return v
+fn findVarInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string, _extern: bool): &Var {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut v := f.FindVar(name, _extern)
+			if v != nil {
+				return v
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut v) in c.vars {
+			if v.AST.Name == name && (v.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return v
+			}
 		}
 	}
 	return nil
@@ -93,11 +109,23 @@ fn findVarInPackage(mut files: []&SymTab, name: string, _extern: bool): &Var {
 
 // Returns type alias by identifier and external state.
 // Returns nil if not exist any type alias in this identifier.
-fn findTypeAliasInPackage(mut files: []&SymTab, name: string, _extern: bool): &TypeAlias {
-	for (_, mut f) in files {
-		mut ta := f.FindTypeAlias(name, _extern)
-		if ta != nil {
-			return ta
+fn findTypeAliasInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string, _extern: bool): &TypeAlias {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut ta := f.FindTypeAlias(name, _extern)
+			if ta != nil {
+				return ta
+			}
+		}
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut ta) in c.typeAliases {
+			if ta.AST.Name == name && (ta.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return ta
+			}
 		}
 	}
 	return nil
@@ -105,11 +133,24 @@ fn findTypeAliasInPackage(mut files: []&SymTab, name: string, _extern: bool): &T
 
 // Returns struct by identifier and external state.
 // Returns nil if not exist any struct in this identifier.
-fn findStructInPackage(mut files: []&SymTab, name: string, _extern: bool): &Struct {
-	for (_, mut f) in files {
-		mut s := f.FindStruct(name, _extern)
-		if s != nil {
-			return s
+fn findStructInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string, _extern: bool): &Struct {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut s := f.FindStruct(name, _extern)
+			if s != nil {
+				return s
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut s) in c.structs {
+			if s.AST.Name == name && (s.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return s
+			}
 		}
 	}
 	return nil
@@ -117,11 +158,24 @@ fn findStructInPackage(mut files: []&SymTab, name: string, _extern: bool): &Stru
 
 // Returns function by identifier and external state.
 // Returns nil if not exist any function in this identifier.
-fn findFuncInPackage(mut files: []&SymTab, name: string, _extern: bool): &Func {
-	for (_, mut file) in files {
-		mut f := file.FindFunc(name, _extern)
-		if f != nil {
-			return f
+fn findFuncInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string, _extern: bool): &Func {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut fnc := f.FindFunc(name, _extern)
+			if fnc != nil {
+				return fnc
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut f) in c.funcs {
+			if f.AST.Name == name && (f.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return f
+			}
 		}
 	}
 	return nil
@@ -129,11 +183,24 @@ fn findFuncInPackage(mut files: []&SymTab, name: string, _extern: bool): &Func {
 
 // Returns trait by identifier.
 // Returns nil if not exist any trait in this identifier.
-fn findTraitInPackage(mut files: []&SymTab, name: string): &Trait {
-	for (_, mut f) in files {
-		mut t := f.FindTrait(name)
-		if t != nil {
-			return t
+fn findTraitInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string): &Trait {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut t := f.FindTrait(name)
+			if t != nil {
+				return t
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut t) in c.traits {
+			if t.AST.Name == name {
+				return t
+			}
 		}
 	}
 	return nil
@@ -141,11 +208,24 @@ fn findTraitInPackage(mut files: []&SymTab, name: string): &Trait {
 
 // Returns enum by identifier.
 // Returns nil if not exist any enum in this identifier.
-fn findEnumInPackage(mut files: []&SymTab, name: string): &Enum {
-	for (_, mut f) in files {
-		mut e := f.FindEnum(name)
-		if e != nil {
-			return e
+fn findEnumInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string): &Enum {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut e := f.FindEnum(name)
+			if e != nil {
+				return e
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut e) in c.enums {
+			if e.AST.Name == name {
+				return e
+			}
 		}
 	}
 	return nil
@@ -153,11 +233,24 @@ fn findEnumInPackage(mut files: []&SymTab, name: string): &Enum {
 
 // Returns enum by identifier.
 // Returns nil if not exist any type enum in this identifier.
-fn findTypeEnumInPackage(mut files: []&SymTab, name: string): &TypeEnum {
-	for (_, mut f) in files {
-		mut e := f.FindTypeEnum(name)
-		if e != nil {
-			return e
+fn findTypeEnumInPackage(mut files: []&SymTab, mut &idx: *nameIndex, name: string): &TypeEnum {
+	// If index is not sealed, perform linear lookup instead of using it.
+	// Because index will allocate seperate list of matches.
+	if !idx.sealed {
+		for (_, mut f) in files {
+			mut te := f.FindTypeEnum(name)
+			if te != nil {
+				return te
+			}
+		}
+		return nil
+	}
+	mut c := idx.get(files, name)
+	if c != nil {
+		for (_, mut e) in c.typeEnums {
+			if e.AST.Name == name {
+				return e
+			}
 		}
 	}
 	return nil

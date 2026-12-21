@@ -1,0 +1,204 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/ast"
+
+// Package-level symbols of the same name.
+// The lists keep the order of the package files and symbol tables.
+// So the first matching element of a list is the same symbol that
+// would be found by scanning the symbol tables of the package files in order.
+struct nameCands {
+	vars:        []&Var
+	typeAliases: []&TypeAlias
+	structs:     []&Struct
+	funcs:       []&Func
+	traits:      []&Trait
+	enums:       []&Enum
+	typeEnums:   []&TypeEnum
+}
+
+// Index of the package-level symbols by name.
+// It is only a candidate filter, all lookups still check the name and
+// the external state of the candidates, so results are the same with the
+// linear scans of the symbol tables.
+//
+// The symbol tables of a package files are not modified after the package
+// symbols are built. The index is used only after it is sealed, which means
+// the symbol tables are complete. It is built lazily, once, after sealing.
+// Before sealing, the candidates are collected by scanning the symbol tables,
+// so lookups always see the current state of the tables.
+struct nameIndex {
+	sealed: bool
+	names:  map[string]&nameCands
+}
+
+// Returns the candidates of the name by scanning the files.
+// Returns nil if there is no symbol with the name.
+fn collectCands(mut files: []&SymTab, name: string): &nameCands {
+	mut c := new(nameCands)
+	mut found := false
+	for (_, mut f) in files {
+		for (_, mut v) in f.Vars {
+			if v.AST.Name == name {
+				c.vars = append(c.vars, v)
+				found = true
+			}
+		}
+		for (_, mut ta) in f.TypeAliases {
+			if ta.AST.Name == name {
+				c.typeAliases = append(c.typeAliases, ta)
+				found = true
+			}
+		}
+		for (_, mut s) in f.Structs {
+			if s.AST.Name == name {
+				c.structs = append(c.structs, s)
+				found = true
+			}
+		}
+		for (_, mut fn_) in f.Funcs {
+			if fn_.AST.Name == name {
+				c.funcs = append(c.funcs, fn_)
+				found = true
+			}
+		}
+		for (_, mut t) in f.Traits {
+			if t.AST.Name == name {
+				c.traits = append(c.traits, t)
+				found = true
+			}
+		}
+		for (_, mut e) in f.Enums {
+			if e.AST.Name == name {
+				c.enums = append(c.enums, e)
+				found = true
+			}
+		}
+		for (_, mut e) in f.TypeEnums {
+			if e.AST.Name == name {
+				c.typeEnums = append(c.typeEnums, e)
+				found = true
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return c
+}
+
+impl nameIndex {
+	// Seals the index. The symbol tables should be complete and
+	// should not be modified after this call.
+	fn seal(mut *self) {
+		self.sealed = true
+		self.names = nil
+	}
+
+	fn cands(mut names: map[string]&nameCands, name: string): &nameCands {
+		mut c, ok := names[name]
+		if !ok {
+			c = new(nameCands)
+			names[name] = c
+		}
+		return c
+	}
+
+	// Builds the index for files.
+	fn build(mut *self, mut files: []&SymTab) {
+		mut names := make(map[string]&nameCands)
+		for (_, mut f) in files {
+			for (_, mut v) in f.Vars {
+				mut c := nameIndex.cands(names, v.AST.Name)
+				c.vars = append(c.vars, v)
+			}
+			for (_, mut ta) in f.TypeAliases {
+				mut c := nameIndex.cands(names, ta.AST.Name)
+				c.typeAliases = append(c.typeAliases, ta)
+			}
+			for (_, mut s) in f.Structs {
+				mut c := nameIndex.cands(names, s.AST.Name)
+				c.structs = append(c.structs, s)
+			}
+			for (_, mut fn_) in f.Funcs {
+				mut c := nameIndex.cands(names, fn_.AST.Name)
+				c.funcs = append(c.funcs, fn_)
+			}
+			for (_, mut t) in f.Traits {
+				mut c := nameIndex.cands(names, t.AST.Name)
+				c.traits = append(c.traits, t)
+			}
+			for (_, mut e) in f.Enums {
+				mut c := nameIndex.cands(names, e.AST.Name)
+				c.enums = append(c.enums, e)
+			}
+			for (_, mut e) in f.TypeEnums {
+				mut c := nameIndex.cands(names, e.AST.Name)
+				c.typeEnums = append(c.typeEnums, e)
+			}
+		}
+		self.names = names
+	}
+
+	// Returns the candidate symbols of the name in files.
+	// Returns nil if there is no symbol with the name.
+	fn get(mut *self, mut files: []&SymTab, name: string): &nameCands {
+		if !self.sealed {
+			return collectCands(files, name)
+		}
+		if self.names == nil {
+			self.build(files)
+		}
+		mut c, ok := self.names[name]
+		if !ok {
+			return nil
+		}
+		return c
+	}
+}
+
+impl nameCands {
+	// Like [SymTab.isDuplicatedName], but for the all files.
+	fn isDuplicated(*self, itself: uintptr, name: string, _extern: bool): bool {
+		for _, v in self.vars {
+			if uintptr(v) != itself && v.AST.Name == name && (v.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return true
+			}
+		}
+		for _, ta in self.typeAliases {
+			if uintptr(ta) != itself && ta.AST.Name == name && (ta.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return true
+			}
+		}
+		for _, s in self.structs {
+			if uintptr(s) != itself && s.AST.Name == name && (s.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return true
+			}
+		}
+		for _, f in self.funcs {
+			if uintptr(f) != itself && f.AST.Name == name && (f.AST.Flags&ast::F_EXTERN != 0) == _extern {
+				return true
+			}
+		}
+		if _extern {
+			return false
+		}
+		for _, t in self.traits {
+			if uintptr(t) != itself && t.AST.Name == name {
+				return true
+			}
+		}
+		for _, e in self.enums {
+			if uintptr(e) != itself && e.AST.Name == name {
+				return true
+			}
+		}
+		for _, te in self.typeEnums {
+			if uintptr(te) != itself && te.AST.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+}
