@@ -27,6 +27,14 @@
 #define __JULE_INLINE_BEFORE_CPP20 inline
 #endif
 
+// Marks functions that are rarely executed, such as the panic paths.
+// It lets compilers to optimize the callers for the common path.
+#if defined(__GNUC__) || defined(__clang__)
+#define __JULE_COLD __attribute__((cold))
+#else
+#define __JULE_COLD
+#endif
+
 #if defined(_MSC_VER)
 #define __JULE_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)

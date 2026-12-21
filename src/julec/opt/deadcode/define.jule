@@ -16,6 +16,14 @@ struct liveTable {
 	fns:     []&sema::FuncIns
 	structs: []&sema::StructIns
 	traits:  []&sema::Trait
+
+	// Membership sets of the live definitions above.
+	// They are always updated together with the lists, and they only used
+	// for fast membership checks. The lists keep the order of the definitions.
+	varSet:    map[&sema::Var]bool
+	fnSet:     map[&sema::FuncIns]bool
+	structSet: map[&sema::StructIns]bool
+	traitSet:  map[&sema::Trait]bool
 }
 
 struct ObjectDeadCode {
@@ -27,39 +35,44 @@ impl ObjectDeadCode {
 	fn new(mut ir: &obj::IR): &ObjectDeadCode {
 		return &ObjectDeadCode{
 			ir: ir,
+			live: liveTable{
+				varSet:    {},
+				fnSet:     {},
+				structSet: {},
+				traitSet:  {},
+			},
 		}
 	}
 
 	fn isLive[T](mut &self, t: T): bool {
-		let mut live: []T = nil
+		mut ok := false
 		const match type T {
 		| &sema::FuncIns:
-			live = self.live.fns
+			_, ok = self.live.fnSet[t]
 		| &sema::Var:
-			live = self.live.vars
+			_, ok = self.live.varSet[t]
 		| &sema::StructIns:
-			live = self.live.structs
+			_, ok = self.live.structSet[t]
 		| &sema::Trait:
-			live = self.live.traits
+			_, ok = self.live.traitSet[t]
 		}
-		for i in live {
-			if live[i] == t {
-				return true
-			}
-		}
-		return false
+		return ok
 	}
 
 	fn pushLive[T](mut &self, mut t: T) {
 		const match type T {
 		| &sema::Var:
 			self.live.vars = append(self.live.vars, t)
+			self.live.varSet[t] = true
 		| &sema::FuncIns:
 			self.live.fns = append(self.live.fns, t)
+			self.live.fnSet[t] = true
 		| &sema::StructIns:
 			self.live.structs = append(self.live.structs, t)
+			self.live.structSet[t] = true
 		| &sema::Trait:
 			self.live.traits = append(self.live.traits, t)
+			self.live.traitSet[t] = true
 		}
 	}
 
