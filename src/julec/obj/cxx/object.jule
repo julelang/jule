@@ -142,6 +142,10 @@ struct ObjectCoder {
 	// Used to avoid duplicated wrapper function generation.
 	traitMetMap: map[&sema::FuncIns][]uintptr
 
+	// Keys of the traitMetMap by method name, in insertion order.
+	// Used to find the possible matches of a method without scanning all keys.
+	traitMetKeys: map[string][]&sema::FuncIns
+
 	ic: &identCoder
 	ec: &exprCoder
 	sc: &scopeCoder
@@ -158,12 +162,13 @@ struct ObjectCoder {
 impl ObjectCoder {
 	fn New(mut ir: &obj::IR, flags: int, mut info: SerializationInfo): &ObjectCoder {
 		mut oc := &ObjectCoder{
-			Flags:       flags,
-			ir:          ir,
-			info:        info,
-			resultMap:   make(map[string]bool),
-			locPaths:    make(map[int]locPath),
-			traitMetMap: make(map[&sema::FuncIns][]uintptr),
+			Flags:        flags,
+			ir:           ir,
+			info:         info,
+			resultMap:    make(map[string]bool),
+			locPaths:     make(map[int]locPath),
+			traitMetMap:  make(map[&sema::FuncIns][]uintptr),
+			traitMetKeys: make(map[string][]&sema::FuncIns),
 		}
 		oc.ic = identCoder.new(oc)
 		oc.ec = exprCoder.new(oc)
@@ -1314,8 +1319,10 @@ impl ObjectCoder {
 
 	fn findTraitMetMap(mut &self, mut m: &sema::Func): (&sema::FuncIns, bool) {
 		mut mins := m.Instances[0]
-		for (mut f, _) in self.traitMetMap {
-			fAST, mAST := f.Decl.AST, m.AST
+		mAST := m.AST
+		// Only the keys of the same method name can match.
+		for (_, mut f) in self.traitMetKeys[mAST.Name] {
+			fAST := f.Decl.AST
 			if fAST.Flags&ast::F_PUBLIC == mAST.Flags&ast::F_PUBLIC &&
 				fAST.Name == mAST.Name &&
 				f.EqualFunc(mins, false) {
@@ -1343,6 +1350,8 @@ impl ObjectCoder {
 				self.traitMetMap[mepf] = append(vals, uintptr(imp))
 			} else {
 				self.traitMetMap[mepf] = append(make([]uintptr, 0), uintptr(imp))
+				mname := mepf.Decl.AST.Name
+				self.traitMetKeys[mname] = append(self.traitMetKeys[mname], mepf)
 			}
 			for (_, mut ins) in imp.Instances {
 				self.funcTrait(ins, mepf)
