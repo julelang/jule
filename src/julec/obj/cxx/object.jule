@@ -92,6 +92,12 @@ struct metadata {
 	concurrent: bool // Whether built-in concurrency used.
 }
 
+// Cached location path of a file for [ObjectCoder.locInfo].
+struct locPath {
+	text: string // Normalized and cstr-escaped file path.
+	n:    int    // Length of the normalized path, before escaping.
+}
+
 // Internal ObjectCoder modes.
 const (
 	F_DEFAULT          = iota            // Default configuration.
@@ -126,6 +132,7 @@ struct ObjectCoder {
 	indentBuffer: []byte
 
 	resultMap:    map[string]bool
+	locPaths:     map[int]locPath // Location paths by FileSet ID, see locInfo.
 	anyTypeMap:   []&sema::Type
 	traitCastMap: []traitCast
 	coSpawnMap:   []&sema::FuncIns
@@ -154,8 +161,9 @@ impl ObjectCoder {
 			Flags:       flags,
 			ir:          ir,
 			info:        info,
-			resultMap:   {},
-			traitMetMap: {},
+			resultMap:   make(map[string]bool),
+			locPaths:    make(map[int]locPath),
+			traitMetMap: make(map[&sema::FuncIns][]uintptr),
 		}
 		oc.ic = identCoder.new(oc)
 		oc.ec = exprCoder.new(oc)
@@ -754,45 +762,58 @@ impl ObjectCoder {
 		self.traitMappers.WriteString("); return nullptr; }\n")!
 	}
 
-	// Writes location information of token as cstr bytes.
-	// Returns count of written bytes.
-	fn locInfo(mut &self, t: &token::Token): (n: int) {
-		file := self.ir.Importer.GetFileSet(t.FileSetID)
+	// Returns the normalized and cstr-escaped location path of the FileSet.
+	// The result is cached for the code generation, so each file path
+	// is normalized and escaped only once.
+	fn locPathOf(mut &self, id: int): locPath {
+		mut lp, ok := self.locPaths[id]
+		if ok {
+			return lp
+		}
+		file := self.ir.Importer.GetFileSet(id)
 		loc := file.Path
 
+		mut path := loc
 		// Normalize path if production compilation enabled.
 		if env::Production {
 			match {
 			| strings::HasPrefix(loc, build::PathStdlib()):
 				// Remove absolute path prefix of standard library.
 				// Just keeps "std/" prefix.
-				path := loc[len(filepath::Dir(build::PathStdlib()))+1:]
-				n = len(path)
-				cstrBytes(&self.Buf, path)
+				path = loc[len(filepath::Dir(build::PathStdlib()))+1:]
 			| strings::HasPrefix(loc, self.ir.Root):
 				// Remove absolute path prefix of root package.
 				// Just keeps "[PackageDirectory]/" prefix.
-				path := loc[len(filepath::Dir(self.ir.Root))+1:]
-				n = len(path)
-				cstrBytes(&self.Buf, path)
-			|:
-				n = len(loc)
-				cstrBytes(&self.Buf, loc)
+				path = loc[len(filepath::Dir(self.ir.Root))+1:]
 			}
-		} else {
-			n = len(loc)
-			cstrBytes(&self.Buf, loc)
 		}
+		mut buf := strings::Builder{}
+		buf.Grow(len(path) + 8)
+		cstrBytes(&buf, path)
+		lp = locPath{
+			text: buf.String(),
+			n:    len(path),
+		}
+		self.locPaths[id] = lp
+		return lp
+	}
+
+	// Writes location information of token as cstr bytes.
+	// Returns count of written bytes.
+	fn locInfo(mut &self, t: &token::Token): (n: int) {
+		lp := self.locPathOf(t.FileSetID)
+		n = lp.n
+		self.write(lp.text)
 		self.write(":")
 		n++
-		mut i := conv::Itoa(t.Row)
-		n += len(i)
-		self.write(i)
+		mut l := self.Buf.Len()
+		obj::WriteInt(&self.Buf, i64(t.Row), 10)
+		n += self.Buf.Len() - l
 		self.write(":")
 		n++
-		i = conv::Itoa(t.Column)
-		n += len(i)
-		self.write(i)
+		l = self.Buf.Len()
+		obj::WriteInt(&self.Buf, i64(t.Column), 10)
+		n += self.Buf.Len() - l
 		return
 	}
 
