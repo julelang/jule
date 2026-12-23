@@ -881,12 +881,15 @@ fn Decode[T](data: []byte, mut &v: *T)! {
 	if intrinsic::Unlikely(v == nil) {
 		panic("std/encoding/json: destination type reference pointer is nil")
 	}
-	d := decoder{
+	mut d := decoder{
 		disallowUnknownFields: true,
 	}
 	d.init()
 	d.setbuf(data)
 	d.decode(v)?
+	if intrinsic::Unlikely(d.scan.eof() == scanError) {
+		unsafe throw d.scan.err
+	}
 }
 
 #disable nilptr
