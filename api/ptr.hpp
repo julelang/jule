@@ -171,7 +171,7 @@ template <typename T> struct __jule_Ptr {
             if (file != nullptr) {
                 const size_t n = strlen(file);
                 char *message = static_cast<char *>(
-                    __jule_malloc((87 + n + 1) * sizeof(char), false));
+                    __jule_malloc((86 + n + 1) * sizeof(char), false));
                 if (!message) [[unlikely]] {
                     __jule_panic(
                         (__jule_U8
@@ -183,9 +183,9 @@ template <typename T> struct __jule_Ptr {
                 (void)std::strncpy(
                     message + 49,
                     "\nruntime: smart pointer is nil\nfile: ", 37);
-                (void)std::strncpy(message + 87, file, n);
-                message[87 + n] = '\0';
-                __jule_panic((__jule_U8 *)message, 87 + n);
+                (void)std::strncpy(message + 86, file, n);
+                message[86 + n] = '\0';
+                __jule_panic((__jule_U8 *)message, 86 + n);
             } else {
                 __jule_panic((__jule_U8 *)__JULE_ERROR__INVALID_MEMORY
                              "\nruntime: smart pointer is nil",
