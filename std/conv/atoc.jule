@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // The Jule code is a modified version of the original Go code from
-// https://github.com/golang/go/blob/go1.27.1/src/strconv/atoc.go and came with this notice.
+// https://github.com/golang/go/blob/go1.27.5/src/internal/strconv/atoc.go and came with this notice.
 //
 // ====================================================
 // Copyright (c) 2009 The Go Authors. All rights reserved.
@@ -68,16 +68,23 @@ fn ParseCmplx(mut s: string, bitSize: int)!: cmplx128 {
 		s = s[1 : len(s)-1]
 	}
 
+	let mut pending: Error // pending range error, or nil
+
 	// Read real part (possibly imaginary part if followed by 'i').
 	mut re, mut n, mut err := parseFloatPrefix(s, size)
 	if err != 0 {
-		throw err
+		if err != ErrRange {
+			throw err
+		}
+		pending = err
 	}
-
 	s = s[n:]
 
 	// If we have nothing left, we're done.
 	if len(s) == 0 {
+		if pending != 0 {
+			throw pending
+		}
 		return cmplx(re, 0)
 	}
 
@@ -94,6 +101,9 @@ fn ParseCmplx(mut s: string, bitSize: int)!: cmplx128 {
 	| 'i':
 		// If 'i' is the last character, we only have an imaginary part.
 		if len(s) == 1 {
+			if pending != 0 {
+				throw pending
+			}
 			return cmplx(0, re)
 		}
 		fall
@@ -104,11 +114,17 @@ fn ParseCmplx(mut s: string, bitSize: int)!: cmplx128 {
 	// Read imaginary part.
 	im, n, err := parseFloatPrefix(s, size)
 	if err != 0 {
-		throw err
+		if err != ErrRange {
+			throw err
+		}
+		pending = err
 	}
 	s = s[n:]
 	if s != "i" {
 		throw ErrSyntax
+	}
+	if pending != 0 {
+		throw pending
 	}
 	return cmplx(re, im)
 }
