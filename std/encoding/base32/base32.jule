@@ -255,7 +255,9 @@ impl Encoding {
 	//
 	// It panics if len(dst) is not enough for decoded length.
 	fn Decode(*self, mut dst: []byte, src: []byte)!: (n: int) {
-		n, _ = self.decode(dst, src)?
+		mut buf := make([]byte, len(src))
+		l := stripNewlines(buf, src)
+		n, _ = self.decode(dst, buf[:l])?
 		return
 	}
 
@@ -273,7 +275,8 @@ impl Encoding {
 	// If the input is malformed, it returns the partially decoded data.
 	fn DecodeString(*self, s: string)!: []byte {
 		mut buf := []byte(s)
-		n, _ := self.decode(buf, buf)?
+		l := stripNewlines(buf, buf)
+		n, _ := self.decode(buf, buf[:l])?
 		return buf[:n]
 	}
 
@@ -567,5 +570,39 @@ impl io::Reader for decoder {
 
 // Constructs a new base32 stream decoder.
 fn NewDecoder(mut enc: &Encoding, mut r: io::Reader): io::Reader {
-	return &decoder{enc: enc, r: r}
+	return &decoder{enc: enc, r: &newlineFilteringReader{wrapped: r}}
+}
+
+// Removes newline characters and returns the number
+// of non-newline characters copied to dst.
+fn stripNewlines(mut dst: []byte, src: []byte): int {
+	mut offset := 0
+	for _, b in src {
+		if b == '\r' || b == '\n' {
+			continue
+		}
+		dst[offset] = b
+		offset++
+	}
+	return offset
+}
+
+struct newlineFilteringReader {
+	wrapped: io::Reader
+}
+
+impl io::Reader for newlineFilteringReader {
+	fn Read(mut *self, mut p: []byte)!: int {
+		mut n := self.wrapped.Read(p)?
+		for n > 0 {
+			mut s := p[0:n]
+			offset := stripNewlines(s, s)
+			if offset > 0 {
+				return offset
+			}
+			// Previous buffer entirely whitespace, read again
+			n = self.wrapped.Read(p)?
+		}
+		return n
+	}
 }
