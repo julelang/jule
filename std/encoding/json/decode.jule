@@ -457,7 +457,7 @@ impl decoder {
 				// Quoted non-string type, parse unquoted value by type to assign.
 				let mut key: []byte
 				if scanFlags&unquoteMask != 0 {
-					key, _ = unquoteBytes(keylit)
+					key = unquoteBytes(keylit)
 					if intrinsic::Unlikely(key == nil) {
 						throw errors::New("json: invalid value for object key:" + unsafe::BytesString(keylit))
 					}
@@ -508,9 +508,8 @@ impl decoder {
 			start := self.readIndex()
 			scanFlags := self.rescanLiteral()?
 			let mut keylit: []byte
-			let mut escape: bool
 			if scanFlags&unquoteMask != 0 {
-				keylit, escape = unquoteBytes(self.data[start:self.readIndex()])
+				keylit = unquoteBytes(self.data[start:self.readIndex()])
 				if intrinsic::Unlikely(keylit == nil) {
 					throw errors::New("json: invalid value for object key:" + unsafe::BytesString(keylit))
 				}
@@ -524,23 +523,10 @@ impl decoder {
 				self.skipSpace()?
 			}
 			self.skipSpace()?
-			// If literal have escape characters, it is escaped literal.
-			// Compare it only escaped cached name, otherwise compere it with non-escape one.
-			// This is fast and safe way, backslash is reserved character.
-			// Therefore, a backslash always means literal is escaped.
-			if escape {
-				for _, f in cache {
-					if f.nameEscHTML == key {
-						f.decode(self, p+f.offset)?
-						goto FieldDecoded
-					}
-				}
-			} else {
-				for _, f in cache {
-					if f.nameNonEsc == key {
-						f.decode(self, p+f.offset)?
-						goto FieldDecoded
-					}
+			for _, f in cache {
+				if f.nameNonEsc == key {
+					f.decode(self, p+f.offset)?
+					goto FieldDecoded
 				}
 			}
 			if self.disallowUnknownFields {
@@ -597,7 +583,7 @@ impl decoder {
 												flags := self.rescanLiteral()?
 												let mut lit: []byte
 												if flags&unquoteMask != 0 {
-													lit, _ = unquoteBytes(self.data[start:self.readIndex()])
+													lit = unquoteBytes(self.data[start:self.readIndex()])
 													if intrinsic::Unlikely(lit == nil) {
 														throw errors::New("json: invalid value for DecodeText function:" + unsafe::BytesString(lit))
 													}
@@ -741,7 +727,7 @@ fn decodeLiteral[T](scanFlags: int, mut data: []byte, mut &v: *T)! {
 		| t.Kind() == comptime::Slice:
 			const match t.Value().Kind() {
 			| comptime::U8:
-				mut s2, _ := unquoteBytes(data)
+				mut s2 := unquoteBytes(data)
 				if intrinsic::Unlikely(s2 == nil) {
 					throw errors::New("json: invalid value for type " + t.String() + ": " + unsafe::BytesString(data))
 				}
@@ -1248,15 +1234,15 @@ fn decodeFloat[T](mut &v: *T, b: []byte)! {
 //
 // We use "#disable boundary" with slices.
 // However, [ubuf::Ubuf] was ~25% faster on a 64-bit MacBook Pro.
-fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
-	ss := ubuf::Ubuf{}
+fn unquoteBytes(s: []byte): []byte {
+	let mut ss: ubuf::Ubuf
 	ss.SetData(s)
 	if ss.Len() < 2 || ss.Get(0) != '"' || ss.Get(ss.Len()-1) != '"' {
-		return nil, false
+		return nil
 	}
 	// Empty literal.
 	if ss.Len() == 2 {
-		return make([]byte, 0), false
+		return make([]byte, 0)
 	}
 	ss.SetLen2(1, ss.Len()-1)
 
@@ -1283,7 +1269,7 @@ fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
 		// GC must be remain for the allocation.
 		// For memory efficiency, new allocation might be used as result or etc.
 		// Therefore avoid making allocation zero-reference and deallocation.
-		return ss.GetData(), false
+		return ss.GetData()
 	}
 
 	b := ubuf::Ubuf{}
@@ -1303,13 +1289,10 @@ fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
 		| c == '\\':
 			r++
 			if r >= ss.Len() {
-				return nil, false
+				return nil
 			}
 			match ss.Get(r) {
-			| '\\':
-				escape = true
-				fall
-			| '"' | '/' | '\'':
+			| '\\' | '"' | '/' | '\'':
 				b.Set(w, ss.Get(r))
 				r++
 				w++
@@ -1337,7 +1320,7 @@ fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
 				r--
 				mut rr := getu4(ss.Slice1(r))
 				if rr < 0 {
-					return nil, false
+					return nil
 				}
 				r += 6
 				if utf16::IsSurrogate(rr) {
@@ -1354,11 +1337,11 @@ fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
 				}
 				w += utf8::EncodeRune(b.Slice1(w), rr)
 			|:
-				return nil, false
+				return nil
 			}
 		| c == '"' | c < ' ':
 			// Quote, control characters are invalid.
-			return nil, false
+			return nil
 		| c < utf8::RuneSelf:
 			// ASCII
 			b.Set(w, c)
@@ -1374,14 +1357,14 @@ fn unquoteBytes(s: []byte): ([]byte, escape: bool) {
 	// GC must be remain for the allocation, do not use b.Slice3 to slice.
 	// For memory efficiency, new allocation might be used as result or etc.
 	// Therefore avoid making allocation zero-reference and deallocation.
-	return b.GetData()[0:w], escape
+	return b.GetData()[0:w]
 }
 
 #disable boundary nilptr
 fn decodeString(scanFlags: int, mut &s: *string, mut lit: []byte): (ok: bool) {
 	let mut s2: []byte
 	if scanFlags&unquoteMask != 0 {
-		s2, _ = unquoteBytes(lit)
+		s2 = unquoteBytes(lit)
 		if intrinsic::Unlikely(s2 == nil) {
 			return false
 		}

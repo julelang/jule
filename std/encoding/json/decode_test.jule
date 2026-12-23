@@ -107,6 +107,42 @@ fn testDecodeMapStringKey(t: &testing::T) {
 	t.Assert(ok, `m2["baz"] is not exist`)
 }
 
+struct dataHTML {
+	Foo: int `json:"<a"`
+}
+
+#test
+fn testDecodeHTML(t: &testing::T) {
+	let mut out: dataHTML
+
+	mut buf := new(strings::Builder)
+	mut enc := Encoder.New(buf)
+	enc.SetEscapeHTML(true)
+
+	enc.Encode(dataHTML{Foo: 128})!
+	mut data := []byte(buf.String())
+	buf.Clear()
+	Decode(data, &out)!
+	if out.Foo != 128 {
+		t.Errorf("expected 128, found {}", out.Foo)
+	}
+	data = []byte(`{"<a": 255}`)
+	Decode(data, &out)!
+	if out.Foo != 255 {
+		t.Errorf("expected 255, found {}", out.Foo)
+	}
+}
+
+#test
+fn testIssue180(t: &testing::T) {
+	let mut out: dataHTML
+	data := []byte(`{"\\u003ca": 255}`)
+	Decode(data, &out) catch {}
+	if out.Foo != 0 {
+		t.Errorf("expected 0, found {}", out.Foo)
+	}
+}
+
 #test
 fn testDecodeMapNumKey(t: &testing::T) {
 	const json = `{"234": "foo key","49": "bar key", "0": "baz key"}`
