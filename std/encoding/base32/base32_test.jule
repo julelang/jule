@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
+use "std/io"
 use "std/strings"
 use "std/testing"
 
@@ -165,7 +166,12 @@ fn testDecoder(t: &testing::T) {
 	for _, case in encodeDecodeMap {
 		mut r := make([]byte, StdEncoding.DecodedLen(len(case[1])))
 		mut dec := NewDecoder(StdEncoding, strings::Reader.New(string(case[1])))
-		n := dec.Read(r)!
+		n := dec.Read(r) catch {
+			if error != io::EOF || len(case[1]) > 0 {
+				t.Errorf("unexpected error: {}", error)
+			}
+			continue
+		}
 		r = r[:n]
 		d := case[0]
 		if len(r) != len(d) {
@@ -191,7 +197,7 @@ fn removePad(b: []byte, padByte: byte): []byte {
 
 #test
 fn testEncodeNoPad(t: &testing::T) {
-	stdNoPaddingEncode := Encoding.New("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", NoPadding)
+	stdNoPaddingEncode := Encoding.New("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").WithPadding(NoPadding)
 	for _, case in encodeDecodeMap {
 		mut r := make([]byte, stdNoPaddingEncode.EncodedLen(len(case[0])))
 		stdNoPaddingEncode.Encode(r, case[0])
@@ -211,7 +217,7 @@ fn testEncodeNoPad(t: &testing::T) {
 
 #test
 fn testDecodeNoPad(t: &testing::T) {
-	stdNoPaddingEncode := Encoding.New("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", NoPadding)
+	stdNoPaddingEncode := Encoding.New("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").WithPadding(NoPadding)
 	for _, case in encodeDecodeMap {
 		case1 := removePad(case[1], '=')
 		mut r := make([]byte, stdNoPaddingEncode.DecodedLen(len(case1)))
