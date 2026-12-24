@@ -1,0 +1,45 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "julec/obj/cst"
+use "std/jule/sema"
+use "std/testing"
+
+// The optimizer replaces an indexing with an unchecked one while the inspector is on it
+// (opt/expr.jule). The inspector must still visit the operands: the dereferences in them
+// (self.table[i] is (*self).table[i]) are rewritten by the same walk.
+#test
+fn testInspectUncheckedIndexing(t: &testing::T) {
+	mut recv := new(sema::Var)
+	mut deref := &sema::UnaryExpr{Expr: &sema::Value{Model: recv}}
+	mut field := &sema::StructSubIdentExpr{Expr: &sema::Value{Model: deref}}
+	mut index := new(sema::Var)
+	mut indexing := &sema::IndexingExpr{
+		Expr:  &sema::Value{Model: field},
+		Index: &sema::Value{Model: index},
+	}
+	mut root := sema::Expr(indexing)
+
+	mut derefs := new(int)
+	mut vars := new(int)
+	mut replaced := new(int)
+	mut inspector := ExprInspector.New()
+	inspector.Inspect(&root, fn|mut m| {
+		match type *m {
+		| &sema::IndexingExpr:
+			mut model := any(&cst::UnsafeIndexingExpr{Node: (*m).(&sema::IndexingExpr)})
+			unsafe { *m = *(*sema::Expr)(&model) }
+			*replaced += 1
+		| &sema::UnaryExpr:
+			*derefs += 1
+		| &sema::Var:
+			*vars += 1
+		|:
+		}
+	})
+
+	t.Assert(*replaced == 1, "the indexing is replaced once")
+	t.Assert(*derefs == 1, "the dereference in the indexed operand is visited")
+	t.Assert(*vars == 2, "the receiver and the index are visited")
+}

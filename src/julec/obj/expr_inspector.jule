@@ -260,6 +260,13 @@ impl ExprInspector {
 			// *(*p).next, and the check of p is decided separately from the check of p.next.
 			mut d := (*m2).(&cst::UnsafeDerefExpr)
 			self.inspect(&d.Base.Expr.Model)
+		| &cst::UnsafeIndexingExpr:
+			// Only the bounds check of the indexing is removed. The operands are evaluated as
+			// before, and the checks in them (self.table[i] is (*self).table[i]) are decided on
+			// their own: they must be visited as those of a checked indexing are.
+			mut x := (*m2).(&cst::UnsafeIndexingExpr)
+			self.inspect(&x.Node.Expr.Model)
+			self.inspect(&x.Node.Index.Model)
 		| &cst::UnsafeTypeAssertionExpr:
 			// The operand of the unchecked assertion is evaluated as before and can contain
 			// expressions of its own.
