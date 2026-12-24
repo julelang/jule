@@ -752,7 +752,14 @@ impl URL {
 					}
 				}
 			}
-			path := self.EscapedPath()
+			mut path := self.EscapedPath()
+			if self.OmitHost && self.Host == "" && self.User == nil && strings::HasPrefix(path, "//") {
+				// Escape the first / in a path starting with "//" and no authority
+				// so that re-parsing the URL doesn't turn the path into an authority
+				// (e.g., Path="//host/p" producing "http://host/p").
+				buf.WriteString("%2F")!
+				path = path[1:]
+			}
 			if path != "" && path[0] != '/' && self.Host != "" {
 				buf.WriteByte('/')!
 			}
@@ -815,8 +822,9 @@ impl URL {
 
 	// Like setPath but for Fragment/RawFragment.
 	fn setFragment(mut *self, f: string)! {
-		self.Fragment = unescape(f, encodingFragment)?
-		escf := escape(self.Fragment, encodingFragment)
+		frag := unescape(f, encodingFragment)?
+		self.Fragment = frag
+		escf := escape(frag, encodingFragment)
 		if f == escf {
 			// Default encoding is fine.
 			self.RawFragment = ""
