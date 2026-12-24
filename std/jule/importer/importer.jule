@@ -16,6 +16,7 @@ use "std/jule/token"
 use "std/os"
 use "std/os/filepath"
 use "std/strings"
+use "std/unicode/utf8"
 use "std/unsafe"
 
 // Read buffer by file path.
@@ -26,6 +27,38 @@ fn readBuff(path: string): []byte {
 		os::Exit(ErrorExitCode)
 		return nil // Avoid error
 	}
+}
+
+// Returns lower-case of the ASCII byte c.
+fn lowerASCII(c: byte): byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// Reports whether the package paths are equal under Unicode case-folding.
+// The result is always the same as strings::EqualFold.
+// Paths of different packages usually share a long prefix and differ near
+// the end, so it compares backwards as long as the bytes are ASCII.
+fn equalPath(a: string, b: string): bool {
+	mut i := len(a) - 1
+	mut j := len(b) - 1
+	for i >= 0 && j >= 0 {
+		x := a[i]
+		y := b[j]
+		if x >= utf8::RuneSelf || y >= utf8::RuneSelf {
+			// Non-ASCII runes need the general case folding.
+			return strings::EqualFold(a, b)
+		}
+		if x != y && lowerASCII(x) != lowerASCII(y) {
+			return false
+		}
+		i--
+		j--
+	}
+	// An ASCII byte is a whole rune, equal strings must end together.
+	return i < 0 && j < 0
 }
 
 // Make compiler error, just text.
@@ -106,7 +139,7 @@ impl sema::Importer for importer {
 	fn GetImport(mut *self, path: string): &sema::ImportInfo {
 		for (_, mut p) in self.pkgs {
 			// avoid case sensitivity for fair comparison
-			if strings::EqualFold(p.Path, path) {
+			if equalPath(p.Path, path) {
 				return p
 			}
 		}
@@ -200,7 +233,7 @@ impl sema::Importer for importer {
 		// Already imported?
 		for _, p in self.pkgs {
 			// avoid case sensitivity for fair comparison
-			if p.Extern == imp.Extern && strings::EqualFold(p.Path, imp.Path) {
+			if p.Extern == imp.Extern && equalPath(p.Path, imp.Path) {
 				imp.ModID = p.ModID
 				return
 			}
