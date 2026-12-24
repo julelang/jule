@@ -1,0 +1,40 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/testing"
+
+struct getRowTest {
+	data: string
+	row:  int
+	line: string
+}
+
+let getRowTests = []getRowTest([
+	{data: "", row: 1, line: ""},
+	{data: "a", row: 1, line: "a"},
+	{data: "a\nbb\n\nccc", row: 1, line: "a"},
+	{data: "a\nbb\n\nccc", row: 2, line: "bb"},
+	{data: "a\nbb\n\nccc", row: 3, line: ""},
+	{data: "a\nbb\n\nccc", row: 4, line: "ccc"},
+	// Rows out of range give the last line.
+	{data: "a\nbb\n\nccc", row: 5, line: "ccc"},
+	{data: "a\nbb\n\nccc", row: 0, line: "ccc"},
+	{data: "a\nbb\n\nccc", row: -1, line: "ccc"},
+	{data: "a\n", row: 1, line: "a"},
+	{data: "a\n", row: 2, line: ""},
+	{data: "\n\n", row: 1, line: ""},
+	{data: "a\r\nb", row: 1, line: "a\r"},
+])
+
+#test
+fn testGetRow(t: &testing::T) {
+	for i, test in getRowTests {
+		mut f := FileSet.New("test")
+		f.Fill([]byte(test.data))
+		line := f.GetRow(test.row)
+		if line != test.line {
+			t.Errorf("#{} GetRow({}), expected {}, found {}", i, test.row, test.line, line)
+		}
+	}
+}
