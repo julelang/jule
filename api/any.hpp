@@ -121,7 +121,7 @@ public:
 
     inline __jule_Any &operator=(const __jule_Any &src) noexcept {
         // Assignment to itself.
-        if (this->data == src.data) {
+        if (this->data == src.data && this->type == src.type) {
             return *this;
         }
 
