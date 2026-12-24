@@ -216,11 +216,12 @@ fn IndexAny(s: string, chars: string): int {
 		}
 		return IndexRune(s, r)
 	}
-	if len(s) > 8 {
+	if shouldUseASCIISet(len(s)) {
 		as, isASCII := asciiSet.make(chars)
 		if isASCII {
-			for i, b in s {
-				if as.contains(byte(b)) {
+			mut i := 0
+			for i < len(s); i++ {
+				if as.contains(s[i]) {
 					return i
 				}
 			}
@@ -253,7 +254,7 @@ fn LastIndexAny(s: string, chars: string): int {
 		}
 		return -1
 	}
-	if len(s) > 8 {
+	if shouldUseASCIISet(len(s)) {
 		as, isASCII := asciiSet.make(chars)
 		if isASCII {
 			mut i := len(s) - 1
@@ -265,12 +266,12 @@ fn LastIndexAny(s: string, chars: string): int {
 			return -1
 		}
 	}
-	mut i := len(s)
 	if len(chars) == 1 {
 		mut rc := rune(chars[0])
 		if rc >= utf8::RuneSelf {
 			rc = utf8::RuneError
 		}
+		mut i := len(s)
 		for i > 0 {
 			r, size := utf8::DecodeLastRuneString(s[:i])
 			i -= size
@@ -280,6 +281,7 @@ fn LastIndexAny(s: string, chars: string): int {
 		}
 		return -1
 	}
+	mut i := len(s)
 	for i > 0 {
 		r, size := utf8::DecodeLastRuneString(s[:i])
 		i -= size
@@ -1150,4 +1152,14 @@ fn ToLower(s: string): string {
 // and no allocation is made.
 fn Clone(s: string): string {
 	return stringslite::Clone(s)
+}
+
+// Returns whether to use the lookup table optimization.
+// The threshold of 8 bytes balances initialization cost against per-byte
+// search cost, performing well across all charset sizes.
+//
+// More complex heuristics (e.g., different thresholds per charset size)
+// add branching overhead that eats away any theoretical improvements.
+fn shouldUseASCIISet(bufLen: int): bool {
+	return bufLen > 8
 }
