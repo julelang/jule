@@ -356,7 +356,8 @@ public:
 
     __jule_Slice<Item> &operator=(const __jule_Slice<Item> &src) noexcept {
         // Assignment to itself.
-        if (this->data.alloc == src.data.alloc) {
+        if (this->data.alloc == src.data.alloc &&
+            this->data.ref == src.data.ref) {
             this->_len = src._len;
             this->_cap = src._cap;
             this->_slice = src._slice;

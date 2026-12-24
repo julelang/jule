@@ -197,7 +197,7 @@ template <typename T> struct __jule_Ptr {
 
     __jule_Ptr<T> &operator=(const __jule_Ptr<T> &src) noexcept {
         // Assignment to itself.
-        if (this->alloc == src.alloc) {
+        if (this->alloc == src.alloc && this->ref == src.ref) {
             return *this;
         }
 

@@ -256,7 +256,8 @@ public:
 
     __jule_String &operator=(const __jule_String &str) {
         // Assignment to itself.
-        if (this->buffer.alloc == str.buffer.alloc) {
+        if (this->buffer.alloc == str.buffer.alloc &&
+            this->buffer.ref == str.buffer.ref) {
             this->_len = str._len;
             this->_slice = str._slice;
             return *this;
