@@ -1,0 +1,234 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/ast"
+use "std/jule/log"
+use "std/jule/mod"
+use "std/jule/parser"
+use "std/jule/resource"
+use "std/jule/sema"
+use "std/jule/token"
+use "std/testing"
+
+// Parameter and result types of the functions of this code are tested.
+// It has many types which are equal or nearly equal to each other.
+let typeSetSource = `
+struct A {}
+struct B {}
+struct G[T] {
+	x: T
+}
+enum E {
+	One,
+}
+enum TE: type {
+	int,
+	bool,
+}
+trait Tr {}
+type SA: A
+type I: int
+type F: fn(x: int): int
+type F2: fn(x: int): int
+type GF[T]: fn(x: T): T
+type GS[T]: []T
+
+fn params(
+	a: int, a2: int, b: i64, c: string, d: any,
+	e: A, f: B, g: SA, h: I,
+	i: E, j: TE, k: Tr,
+	l: G[int], m: G[string], n: G[[]int], o: G[A], p: G[F], q: G[fn(x: int): int],
+	r: fn(x: int): int, s: F, t: F2, u: GF[int], v: fn(x: string): string, w: GF[string],
+	x: []int, x2: []int, y: []fn(x: int): int, z: []F, z2: [][]int, z3: GS[int],
+	aa: [1]int, ab: [2]int, ac: [1]string, ad: [1]int,
+	ae: map[int]string, af: map[string]int, ag: map[int]int, ah: map[int][]F,
+	ai: map[int][]fn(x: int): int,
+	aj: chan int, ak: <-chan int, al: chan<- int, am: chan string,
+	an: *int, ao: *unsafe, ap: *unsafe, aq: &int, ar: &A, at: &G[int], au: *G[F],
+	av: []&F, aw: []&fn(x: int): int, ax: &SA
+) {}
+
+fn result1(): (int, string) { return 0, "" }
+fn result2(): (int, F) { return 0, nil }
+fn result3(): (int, fn(x: int): int) { return 0, nil }
+`
+
+struct keyTestImporter {
+	fileset: &token::FileSet
+}
+
+impl sema::Importer for keyTestImporter {
+	fn GetFileSet(mut *self, id: int): &token::FileSet {
+		return self.fileset
+	}
+
+	fn HasTag(mut *self, tag: string): bool {
+		return false
+	}
+
+	fn SetMod(mut *self, mut mod: &mod::Mod) {}
+
+	fn GetMod(mut *self): &mod::Mod {
+		return nil
+	}
+
+	fn ModByID(mut *self, id: mod::ID): &mod::Mod {
+		return nil
+	}
+
+	fn RegisterMod(mut *self) {}
+
+	fn SetMainPackagePath(mut *self, path: string) {}
+
+	fn GetMainPackagePath(mut *self): string {
+		return "/julec/obj/cxx/test"
+	}
+
+	fn GetImport(mut *self, path: string): &sema::ImportInfo {
+		return nil
+	}
+
+	fn ImportPackage(mut *self, path: string, updateMod: bool): ([]&ast::AST, []log::Log) {
+		return nil, nil
+	}
+
+	fn Imported(mut *self, mut imp: &sema::ImportInfo) {}
+
+	fn AllPackages(mut *self): []&sema::ImportInfo {
+		return nil
+	}
+
+	fn GetFile(mut *self, path: string): resource::File {
+		return nil
+	}
+
+	fn IncludeFile(mut *self, path: string): resource::File {
+		return nil
+	}
+
+	fn IncludedFile(mut *self, mut file: resource::File) {}
+}
+
+// Returns types of the parameters and results of functions of typeSetSource.
+fn typeSetTypes(t: &testing::T): []&sema::Type {
+	mut fs := token::FileSet.New("/julec/obj/cxx/test/types.jule")
+	fs.ID = 0
+	fs.Fill([]byte(typeSetSource))
+	mut tokens, errors := token::AppendAll(nil, fs, parser::TokenOptions)
+	if len(errors) > 0 {
+		t.Errorf("lexer issue: {}", errors[0].Text)
+		return nil
+	}
+	mut finfo := parser::ParseFile(fs, tokens)
+	if len(finfo.Errors) > 0 {
+		t.Errorf("parser issue: {}", finfo.Errors[0].Text)
+		return nil
+	}
+	mut table, logs := sema::AnalyzeFile(finfo.AST, &keyTestImporter{fileset: fs}, sema::Default)
+	if len(logs) > 0 {
+		t.Errorf("semantic issue: {}", logs[0].Text)
+		return nil
+	}
+	let mut types: []&sema::Type = nil
+	for _, mut f in table.Funcs {
+		for _, mut ins in f.Instances {
+			for _, mut p in ins.Params {
+				types = append(types, p.Type)
+			}
+			if ins.Result != nil {
+				types = append(types, ins.Result)
+			}
+		}
+	}
+	return types
+}
+
+fn findLinear(mut types: []&sema::Type, mut t: &sema::Type): int {
+	for i, mut t2 in types {
+		if t2.Equal(t) {
+			return i
+		}
+	}
+	return -1
+}
+
+// Adds all of the types to a new set in the given order and compares
+// each lookup with the linear search.
+fn checkTypeSet(t: &testing::T, mut types: []&sema::Type) {
+	mut set := typeSet{}
+	let mut list: []&sema::Type = nil
+	for i, mut x in types {
+		expected := findLinear(list, x)
+		found := set.find(x)
+		if expected != found {
+			t.Errorf("#{} find({}), expected {}, found {}", i, x.String(), expected, found)
+			return
+		}
+		if expected == -1 {
+			if set.add(x) != len(list) {
+				t.Errorf("#{} add({}) returns wrong index", i, x.String())
+				return
+			}
+			list = append(list, x)
+		}
+	}
+}
+
+#test
+fn testTypeKeyOfEqualTypes(t: &testing::T) {
+	mut types := typeSetTypes(t)
+	if len(types) != 56 {
+		t.Errorf("types are not collected: {}", len(types))
+	}
+	for _, mut a in types {
+		ka, aok := typeKey(a)
+		if !aok {
+			t.Errorf("type has no key: {}", a.String())
+			continue
+		}
+		for _, mut b in types {
+			if a.Equal(b) {
+				kb, bok := typeKey(b)
+				if !bok || ka != kb {
+					t.Errorf("equal types have different keys: {} and {}", a.String(), b.String())
+				}
+			}
+		}
+	}
+}
+
+#test
+fn testTypeSet(t: &testing::T) {
+	mut types := typeSetTypes(t)
+	mut n := len(types)
+	// The result of Equal may depend on the order for function types,
+	// so check every rotation and reversed rotations.
+	mut offset := 0
+	for offset < n; offset++ {
+		let mut forward: []&sema::Type = nil
+		let mut backward: []&sema::Type = nil
+		mut i := 0
+		for i < n; i++ {
+			forward = append(forward, types[(i+offset)%n])
+			backward = append(backward, types[(n-1-i+offset)%n])
+		}
+		checkTypeSet(t, forward)
+		checkTypeSet(t, backward)
+	}
+}
+
+#test
+fn testTypeSetUnkeyed(t: &testing::T) {
+	mut types := typeSetTypes(t)
+	if len(types) == 0 {
+		return
+	}
+	// A type which cannot be keyed, the set must use the linear search.
+	mut nested := &sema::Type{Kind: types[0]}
+	_, ok := typeKey(nested)
+	t.Assert(!ok, "nested type has key")
+	let mut list: []&sema::Type = [nested]
+	list = append(list, types...)
+	checkTypeSet(t, list)
+}

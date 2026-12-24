@@ -1,0 +1,144 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/sema"
+
+// Seeds of the typeKey function, to keep different kinds apart.
+const (
+	_ = iota
+	funcTypeKey
+	unsafePtrTypeKey
+	ptrTypeKey
+	chanTypeKey
+	sptrTypeKey
+	sliceTypeKey
+	tupleTypeKey
+	mapTypeKey
+	arrayTypeKey
+	structTypeKey
+)
+
+// Combines the key of an element type into the key of a composite type.
+fn mixTypeKey(h: u64, x: u64): u64 {
+	return (h ^ x) * 0x100000001B3
+}
+
+// Returns the key of a composite type by its seed and element types.
+fn compositeTypeKey(seed: u64, mut types: ...&sema::Type): (key: u64, ok: bool) {
+	key = seed
+	for (_, mut t) in types {
+		x, xok := typeKey(t)
+		if !xok {
+			return 0, false
+		}
+		key = mixTypeKey(key, x)
+	}
+	return key, true
+}
+
+// Returns a key of the type for typeSet. Types which are equal by sema::Type.Equal
+// always have the same key, but different types may share a key.
+// Reports false if the type cannot be keyed.
+//
+// Keep it in sync with the Equal methods of the type kinds in std/jule/sema.
+fn typeKey(mut t: &sema::Type): (key: u64, ok: bool) {
+	match type t.Kind {
+		// These kinds are equal only to themselves.
+	| &sema::Prim:
+		return u64(uintptr(t.Kind.(&sema::Prim))), true
+	| &sema::Enum:
+		return u64(uintptr(t.Kind.(&sema::Enum))), true
+	| &sema::TypeEnum:
+		return u64(uintptr(t.Kind.(&sema::TypeEnum))), true
+	| &sema::Trait:
+		return u64(uintptr(t.Kind.(&sema::Trait))), true
+	| &sema::StructIns:
+		// A function type may be equal to a strict type alias of a function type,
+		// so all of them have the same key.
+		if t.Func() != nil {
+			return funcTypeKey, true
+		}
+		mut s := t.Kind.(&sema::StructIns)
+		key = mixTypeKey(structTypeKey, u64(uintptr(s.Decl)))
+		for (_, mut g) in s.Generics {
+			x, xok := typeKey(g.Type)
+			if !xok {
+				return 0, false
+			}
+			key = mixTypeKey(key, x)
+		}
+		return key, true
+	| &sema::FuncIns:
+		return funcTypeKey, true
+	| &sema::Ptr:
+		mut p := t.Kind.(&sema::Ptr)
+		if p.IsUnsafe() {
+			return unsafePtrTypeKey, true
+		}
+		return compositeTypeKey(ptrTypeKey, p.Value)
+	| &sema::Chan:
+		return compositeTypeKey(chanTypeKey, t.Kind.(&sema::Chan).Value)
+	| &sema::Sptr:
+		return compositeTypeKey(sptrTypeKey, t.Kind.(&sema::Sptr).Value)
+	| &sema::Slice:
+		return compositeTypeKey(sliceTypeKey, t.Kind.(&sema::Slice).Value)
+	| &sema::Tuple:
+		return compositeTypeKey(tupleTypeKey, t.Kind.(&sema::Tuple).Types...)
+	| &sema::Map:
+		mut m := t.Kind.(&sema::Map)
+		return compositeTypeKey(mapTypeKey, m.Key, m.Value)
+	| &sema::Array:
+		return compositeTypeKey(arrayTypeKey, t.Kind.(&sema::Array).Value)
+	}
+	return 0, false
+}
+
+// Set of distinct types by sema::Type.Equal, in insertion order.
+// The types must not be mutated after they are added.
+struct typeSet {
+	types:   []&sema::Type
+	buckets: map[u64][]int // Indexes of the types by typeKey, ascending.
+	unkeyed: bool          // Reports whether any type could not be keyed.
+}
+
+impl typeSet {
+	// Returns the index of the first type which is equal to t, -1 if not exist.
+	fn find(mut *self, mut t: &sema::Type): int {
+		key, ok := typeKey(t)
+		if ok && !self.unkeyed {
+			// Only the types with the same key can be equal to t.
+			if self.buckets != nil {
+				for _, i in self.buckets[key] {
+					if self.types[i].Equal(t) {
+						return i
+					}
+				}
+			}
+			return -1
+		}
+		for (i, mut t2) in self.types {
+			if t2.Equal(t) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Appends the type and returns its index.
+	// The set must not have a type which is equal to t.
+	fn add(mut *self, mut t: &sema::Type): int {
+		i := len(self.types)
+		self.types = append(self.types, t)
+		key, ok := typeKey(t)
+		if !ok {
+			self.unkeyed = true
+			return i
+		}
+		if self.buckets == nil {
+			self.buckets = make(map[u64][]int)
+		}
+		self.buckets[key] = append(self.buckets[key], i)
+		return i
+	}
+}

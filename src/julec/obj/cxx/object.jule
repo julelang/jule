@@ -126,14 +126,14 @@ struct ObjectCoder {
 	ir:          &obj::IR
 	info:        SerializationInfo
 	anons:       []&anonHash
-	deallocated: []&sema::Type // GC deallocated types for dynamic programming.
+	deallocated: typeSet // GC deallocated types for dynamic programming.
 
 	// Current indentation.
 	indentBuffer: []byte
 
 	resultMap:    map[string]bool
 	locPaths:     map[int]locPath // Location paths by FileSet ID, see locInfo.
-	anyTypeMap:   []&sema::Type
+	anyTypes:     typeSet
 	traitCastMap: []traitCast
 	coSpawnMap:   []&sema::FuncIns
 	traitMap:     []&traitHash
@@ -198,15 +198,6 @@ impl ObjectCoder {
 	// Writes indention string by indentBuffer.
 	fn indent(mut &self) {
 		self.Buf.Write(self.indentBuffer)!
-	}
-
-	fn findAnyType(mut &self, mut t: &sema::Type): int {
-		for (i, mut at) in self.anyTypeMap {
-			if at.Equal(t) {
-				return i
-			}
-		}
-		return -1
 	}
 
 	fn pushCoSpawn(mut &self, mut f: &sema::FuncIns): int {
@@ -341,13 +332,11 @@ impl ObjectCoder {
 	}
 
 	fn pushDealloc(mut &self, mut t: &sema::Type): int {
-		for i, dt in self.deallocated {
-			if dt.Equal(t) {
-				return i
-			}
+		mut i := self.deallocated.find(t)
+		if i != -1 {
+			return i
 		}
-		i := len(self.deallocated)
-		self.deallocated = append(self.deallocated, t)
+		i = self.deallocated.add(t)
 		self.deallocObj.WriteString("void " + deallocatedTypeIdent)!
 		self.deallocObj.WriteString(conv::Itoa(i))!
 		self.deallocObj.WriteString("(__jule_Ptr<__jule_Uintptr> &alloc) noexcept { alloc.__as<")!
@@ -413,12 +402,11 @@ impl ObjectCoder {
 	}
 
 	fn pushAnyType(mut &self, mut t: &sema::Type): (i: int) {
-		i = self.findAnyType(t)
+		i = self.anyTypes.find(t)
 		if i != -1 {
 			return
 		}
-		i = len(self.anyTypeMap)
-		self.anyTypeMap = append(self.anyTypeMap, t)
+		i = self.anyTypes.add(t)
 		si := conv::Itoa(i)
 		// We handling map and channel types as smart pointer,
 		// because this kind types implemented as smart pointers
