@@ -1,0 +1,99 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/parser"
+use "std/jule/token"
+use "std/strings"
+use "std/testing"
+
+struct accessTest {
+	from:   string // Path of the file which accesses the define.
+	define: string // Path of the file of the private define.
+	ok:     bool
+}
+
+let accessTests = []accessTest([
+	{from: "/p/a/x.jule", define: "/p/a/x.jule", ok: true},
+	{from: "/p/a/x.jule", define: "/p/a/y.jule", ok: true},
+	{from: "/p/a/x.jule", define: "/p/b/y.jule", ok: false},
+	{from: "/p/a/x.jule", define: "/p/ab/y.jule", ok: false},
+	{from: "/p/ab/x.jule", define: "/p/a/y.jule", ok: false},
+	{from: "/p/a/x.jule", define: "/p/a/sub/y.jule", ok: false},
+	{from: "/p/a/sub/x.jule", define: "/p/a/y.jule", ok: false},
+	// Same directory, but the paths are not written in the same way.
+	{from: "/p/a/x.jule", define: "/p//a/y.jule", ok: true},
+	{from: "/p/a/x.jule", define: "/p/a/./y.jule", ok: true},
+	{from: "/p/a/x.jule", define: "/p/b/../a/y.jule", ok: true},
+])
+
+#test
+fn testIsAccessibleDefine(t: &testing::T) {
+	for i, test in accessTests {
+		mut from := token::FileSet.New(test.from)
+		from.ID = 0
+		mut define := token::FileSet.New(test.define)
+		define.ID = 1
+		mut s := &sema{
+			file: &SymTab{File: from},
+			importer: &testImporter{filesets: [from, define]},
+		}
+		tok := &token::Token{FileSetID: define.ID}
+		ok := s.isAccessibleDefine(false, tok)
+		if ok != test.ok {
+			t.Errorf("#{} isAccessibleDefine from {} to {}, expected {}, found {}",
+				i, test.from, test.define, test.ok, ok)
+		}
+		if !s.isAccessibleDefine(true, tok) {
+			t.Errorf("#{} public define is not accessible", i)
+		}
+	}
+}
+
+struct initCycleTest {
+	code:  string
+	cycle: bool
+}
+
+let initCycleTests = []initCycleTest([
+	{code: "let a: int = b\nlet b: int = a", cycle: true},
+	{code: "let a: int = f()\nfn f(): int { return a }", cycle: true},
+	{code: "let a: int = f()\nfn f(): int { return b }\nlet b: int = a", cycle: true},
+	{code: "let a: int = g[int]()\nfn g[T](): int { return a }", cycle: true},
+	// A cycle which is found after other variables are checked.
+	{code: "let x: int = 1\nlet y: int = x\nlet a: int = b + y\nlet b: int = a", cycle: true},
+	{code: "let a: int = b\nlet b: int = c\nlet c: int = 1", cycle: false},
+	// Variables which share references without a cycle.
+	{code: "fn f(): int { return p }\nlet p: int = 1\nlet x: int = f()\nlet y: int = f()", cycle: false},
+	{code: "fn f(n: int): int { if n > 0 { return f(n - 1) }\nreturn 0 }\nlet a: int = f(1)\nlet b: int = f(2)", cycle: false},
+])
+
+#test
+fn testInitializationCycles(t: &testing::T) {
+	for i, test in initCycleTests {
+		mut fs := token::FileSet.New("/jule/sema/test")
+		fs.ID = 0
+		fs.Fill([]byte(test.code))
+		mut tokens, errors := token::AppendAll(nil, fs, parser::TokenOptions)
+		if len(errors) > 0 {
+			t.Errorf("#{} lexer issue", i)
+			continue
+		}
+		mut finfo := parser::ParseFile(fs, tokens)
+		if len(finfo.Errors) > 0 {
+			t.Errorf("#{} parser issue", i)
+			continue
+		}
+		_, logs := AnalyzeFile(finfo.AST, &testImporter{filesets: [fs]}, Default)
+		match {
+		| !test.cycle:
+			if len(logs) > 0 {
+				t.Errorf("#{} unexpected error: {}", i, logs[0].Text)
+			}
+		| len(logs) == 0:
+			t.Errorf("#{} initialization cycle is not detected", i)
+		| !strings::Contains(logs[0].Text, "illegal cross cycle"):
+			t.Errorf("#{} unexpected error: {}", i, logs[0].Text)
+		}
+	}
+}
