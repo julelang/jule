@@ -124,9 +124,12 @@ impl Type {
 	// see developer reference (9) for details, returns the actual kind of
 	// the source type of the struct.
 	fn ActualKind(mut *self): Kind {
-		mut s, ok := self.Kind.(&StructIns)
-		if ok && s.Source != nil {
-			return s.Source.ActualKind()
+		match type self.Kind {
+		| &StructIns:
+			mut s := self.Kind.(&StructIns)
+			if s.Source != nil {
+				return s.Source.ActualKind()
+			}
 		}
 		return self.Kind
 	}
@@ -270,90 +273,99 @@ impl Type {
 		}
 	}
 
+	// Returns the actual kind of the type if it is a T, nil otherwise.
+	// Same as asserting the result of ActualKind to T, but it checks the
+	// dynamic type of the kind first, so nothing is copied on a mismatch.
+	fn actual[T](mut *self): T {
+		match type self.Kind {
+		| &StructIns:
+			mut s := self.Kind.(&StructIns)
+			if s.Source != nil {
+				return s.Source.actual[T]()
+			}
+		}
+		match type self.Kind {
+		| T:
+			return self.Kind.(T)
+		}
+		let mut none: T
+		return none
+	}
+
 	// Returns primitive type if actual kind is primitive type, nil if not.
 	fn Prim(mut *self): &Prim {
-		mut p, _ := self.ActualKind().(&Prim)
-		return p
+		return self.actual[&Prim]()
 	}
 
 	// Returns channel type if actual kind is channel, nil if not.
 	fn Chan(mut *self): &Chan {
-		mut c, _ := self.ActualKind().(&Chan)
-		return c
+		return self.actual[&Chan]()
 	}
 
 	// Returns reference type if actual kind is smart pointer, nil if not.
 	fn Sptr(mut *self): &Sptr {
-		mut p, _ := self.ActualKind().(&Sptr)
-		return p
+		return self.actual[&Sptr]()
 	}
 
 	// Returns pointer type if actual kind is pointer, nil if not.
 	fn Ptr(mut *self): &Ptr {
-		mut p, _ := self.ActualKind().(&Ptr)
-		return p
+		return self.actual[&Ptr]()
 	}
 
 	// Returns enum type if actual kind is enum, nil if not.
 	fn Enum(mut *self): &Enum {
-		mut e, _ := self.ActualKind().(&Enum)
-		return e
+		return self.actual[&Enum]()
 	}
 
 	// Returns type enum if actual kind is type enum, nil if not.
 	fn TypeEnum(mut *self): &TypeEnum {
-		mut e, _ := self.ActualKind().(&TypeEnum)
-		return e
+		return self.actual[&TypeEnum]()
 	}
 
 	// Returns array type if actual kind is array, nil if not.
 	fn Array(mut *self): &Array {
-		mut a, _ := self.ActualKind().(&Array)
-		return a
+		return self.actual[&Array]()
 	}
 
 	// Returns slice type if actual kind is slice, nil if not.
 	fn Slice(mut *self): &Slice {
-		mut s, _ := self.ActualKind().(&Slice)
-		return s
+		return self.actual[&Slice]()
 	}
 
 	// Returns function type if actual kind is function, nil if not.
 	fn Func(mut *self): &FuncIns {
-		mut f, _ := self.ActualKind().(&FuncIns)
-		return f
+		return self.actual[&FuncIns]()
 	}
 
 	// Returns struct type if actual kind is structure, nil if not.
 	fn Struct(mut *self): &StructIns {
-		mut s, _ := self.ActualKind().(&StructIns)
-		return s
+		return self.actual[&StructIns]()
 	}
 
 	// Returns struct type if actual kind is structure.
 	// If type kind is the strict type alias source, returns the underlying
 	// structure type of the strict type alias.
 	fn SoftStruct(mut *self): &StructIns {
-		mut s, _ := self.Kind.(&StructIns)
-		return s
+		match type self.Kind {
+		| &StructIns:
+			return self.Kind.(&StructIns)
+		}
+		return nil
 	}
 
 	// Returns trait type if actual kind is trait, nil if not.
 	fn Trait(mut *self): &Trait {
-		mut t, _ := self.ActualKind().(&Trait)
-		return t
+		return self.actual[&Trait]()
 	}
 
 	// Returns map type if actual kind is map, nil if not.
 	fn Map(mut *self): &Map {
-		mut m, _ := self.ActualKind().(&Map)
-		return m
+		return self.actual[&Map]()
 	}
 
 	// Returns tuple type if actual kind is tuple, nil if not.
 	fn Tuple(mut *self): &Tuple {
-		mut t, _ := self.ActualKind().(&Tuple)
-		return t
+		return self.actual[&Tuple]()
 	}
 
 	// Reports whether kind is comptime type.
@@ -564,8 +576,12 @@ impl Kind for Chan {
 
 	// Reports whether types are same.
 	fn Equal(&self, other: &Type): bool {
-		c, ok := other.Kind.(&Chan)
-		return ok && self.Recv == c.Recv && self.Send == c.Send && self.Value.Equal(c.Value)
+		match type other.Kind {
+		| &Chan:
+			c := other.Kind.(&Chan)
+			return self.Recv == c.Recv && self.Send == c.Send && self.Value.Equal(c.Value)
+		}
+		return false
 	}
 }
 
@@ -580,8 +596,11 @@ impl Kind for Sptr {
 
 	// Reports whether types are same.
 	fn Equal(&self, other: &Type): bool {
-		p, ok := other.Kind.(&Sptr)
-		return ok && self.Value.Equal(p.Value)
+		match type other.Kind {
+		| &Sptr:
+			return self.Value.Equal(other.Kind.(&Sptr).Value)
+		}
+		return false
 	}
 }
 
@@ -596,8 +615,11 @@ impl Kind for Slice {
 
 	// Reports whether types are same.
 	fn Equal(&self, other: &Type): bool {
-		s, ok := other.Kind.(&Slice)
-		return ok && self.Value.Equal(s.Value)
+		match type other.Kind {
+		| &Slice:
+			return self.Value.Equal(other.Kind.(&Slice).Value)
+		}
+		return false
 	}
 }
 
@@ -657,8 +679,12 @@ impl Kind for Map {
 
 	// Reports whether types are same.
 	fn Equal(&self, other: &Type): bool {
-		m, ok := other.Kind.(&Map)
-		return ok && self.Key.Equal(m.Key) && self.Value.Equal(m.Value)
+		match type other.Kind {
+		| &Map:
+			m := other.Kind.(&Map)
+			return self.Key.Equal(m.Key) && self.Value.Equal(m.Value)
+		}
+		return false
 	}
 }
 
@@ -682,8 +708,12 @@ impl Kind for Array {
 
 	// Reports whether types are same.
 	fn Equal(&self, other: &Type): bool {
-		a, ok := other.Kind.(&Array)
-		return ok && self.N == a.N && self.Value.Equal(a.Value)
+		match type other.Kind {
+		| &Array:
+			a := other.Kind.(&Array)
+			return self.N == a.N && self.Value.Equal(a.Value)
+		}
+		return false
 	}
 }
 
