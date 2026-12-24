@@ -214,24 +214,37 @@ impl Scanner {
 				self.buf = newBuf
 				self.start = 0
 			}
-			// Finally we can read some input
-			n := self.r.Read(self.buf[self.end:]) catch {
-				if error == io::EOF {
-					// Read buffer should not be empty.
-					// So, by documentation of the io::Reader,
-					// the zero read count means EOF.
-					self.state |= scanEOF
-					// If there is data in the buffer, give the splitter function
-					// a chance to handle data with EOF state. So, do not return here.
-					// Let next iteration step handle this case.
-					continue
+			// Finally we can read some input. Make sure we don't get stuck with
+			// a misbehaving Reader. Officially we don't need to do this, but let's
+			// be extra careful: Scanner is for safe, simple jobs.
+			mut loop := 0
+			for {
+				n := self.r.Read(self.buf[self.end:]) catch {
+					if error == io::EOF {
+						// Read buffer should not be empty.
+						// So, by documentation of the io::Reader,
+						// the zero read count means EOF.
+						self.state |= scanEOF
+						// If there is data in the buffer, give the splitter function
+						// a chance to handle data with EOF state. So, do not return here.
+						// Let next iteration step handle this case.
+						break
+					}
+					throw error
 				}
-				throw error
+				if n < 0 || len(self.buf)-self.end < n {
+					throw ErrBadReadCount
+				}
+				self.end += n
+				if n > 0 {
+					self.empties = 0
+					break
+				}
+				loop++
+				if loop > maxConsecutiveEmptyReads {
+					throw io::ErrNoProgress
+				}
 			}
-			if n < 0 || len(self.buf)-self.end < n {
-				throw ErrBadReadCount
-			}
-			self.end += n
 		}
 	}
 
