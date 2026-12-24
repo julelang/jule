@@ -53,12 +53,25 @@ impl pchan {
 					break
 				}
 				let mut data: T
-				self.queue.dequeue(&data)
-				if recvp.stack != 0 {
-					unsafe { *(*T)(recvp.stack) = data }
+				deq, _ := self.queue.dequeue(&data)
+				if deq {
+					if recvp.stack != 0 {
+						unsafe { *(*T)(recvp.stack) = data }
+					}
+					recvp.stack = 0  // Set stack pointer to zero, marked as received.
+					recvp.ticket = 0 // Set ticket to zero, marked as received for select statements.
+				} else if recvp.ticket&parkerSelect != 0 {
+					// Select receiver on empty closed channel: write zero value
+					// and clear spurious wakeup signs so select returns this case.
+					if recvp.stack != 0 {
+						unsafe { *(*T)(recvp.stack) = data }
+					}
+					recvp.stack = 0
+					recvp.ticket = 0
 				}
-				recvp.stack = 0  // Set stack pointer to zero, marked as received.
-				recvp.ticket = 0 // Set ticket to zero, marked as received for select statements.
+				// For regular recv() when deq == false, keep stack != 0 so it
+				// treats this as a spurious wakeup, retries queue.dequeue, sees
+				// closed, and returns ok == false.
 				recvp.t.parker.unpark()
 			}
 		}
@@ -550,7 +563,7 @@ fn unparkAll(mut &q: *waitq, clearSpuriousSigns: bool) {
 		if p == nil {
 			break
 		}
-		if clearSpuriousSigns {
+		if clearSpuriousSigns && p.ticket&parkerSelect != 0 {
 			p.stack = 0  // Set stack pointer to zero, marked as received/sent.
 			p.ticket = 0 // Set ticket to zero, marked as received/sent for select statements.
 		}
