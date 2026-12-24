@@ -12,6 +12,7 @@ use "std/jule/directive"
 use "std/jule/log"
 use "std/jule/token"
 use "std/jule/types"
+use "std/os/filepath"
 use "std/runtime"
 use "std/slices"
 use "std/strings"
@@ -515,8 +516,15 @@ impl sema {
 			// public or built-in
 			return true
 		}
-		selfDir := self.file.File.Dir()
 		file := self.importer.GetFileSet(token.FileSetID)
+		// Equal directory parts of the paths always give equal directories.
+		// Compare them first, because computing a directory allocates.
+		selfParent, _ := filepath::Split(self.file.File.Path)
+		tokenParent, _ := filepath::Split(file.Path)
+		if selfParent == tokenParent {
+			return true
+		}
+		selfDir := self.file.File.Dir()
 		tokenDir := file.Dir()
 		if selfDir == tokenDir {
 			// define is in the same package
