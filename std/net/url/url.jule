@@ -666,13 +666,13 @@ impl URL {
 	// Returns a new [URL] with the provided path elements joined to
 	// any existing path and the resulting path cleaned of any ./ or ../ elements.
 	// Any sequences of multiple / characters will be reduced to a single /.
-	fn JoinPath(mut *self, elem: ...string): &URL {
-		unsafe { *(&elem) = append([self.EscapedPath()], elem...) }
+	fn JoinPath(mut *self, mut elem: ...string)!: &URL {
+		elem = append([self.EscapedPath()], elem...)
 		mut p := ""
 		if !strings::HasPrefix(elem[0], "/") {
 			// Return a relative path if u is relative,
 			// but ensure that it contains no ../ elements.
-			unsafe { (*(&elem))[0] = "/" + elem[0] }
+			elem[0] = "/" + elem[0]
 			p = path::Join(elem...)[1:]
 		} else {
 			p = path::Join(elem...)
@@ -683,7 +683,7 @@ impl URL {
 			p += "/"
 		}
 		mut url := *self
-		url.setPath(p)!
+		url.setPath(p)?
 		return new(URL, url)
 	}
 
@@ -1201,7 +1201,8 @@ fn ParseQuery(query: string)!: Values {
 
 // Returns a [URL] string with the provided path elements joined to
 // the existing path of base and the resulting path cleaned of any ./ or ../ elements.
-fn JoinPath(base: string, elem: ...string)!: string {
+fn JoinPath(base: string, mut elem: ...string)!: string {
 	mut url := Parse(base)?
-	return url.JoinPath(elem...).String()
+	url = url.JoinPath(elem...)?
+	return url.String()
 }
