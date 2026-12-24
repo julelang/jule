@@ -317,8 +317,15 @@ public:
     }
 
     inline void push(const Item &item) {
+        if (this->_cap - this->_len >= 1) {
+            this->__push(item);
+            return;
+        }
+        // Copy item before reallocation in case it aliases this slice
+        // (use-after-free). See issue #190.
+        Item copy = item;
         this->alloc_for_append(1);
-        this->__push(item);
+        this->_slice[this->_len++] = std::move(copy);
     }
 
     // Common template for mutable appendation.
@@ -326,10 +333,25 @@ public:
         if (items._len == 0) {
             return;
         }
-        this->alloc_for_append(items._len);
+        if (this->_cap - this->_len >= items._len) {
+            (void)std::copy(items._slice, items._slice + items._len,
+                            this->_slice + this->_len);
+            this->_len += items._len;
+            return;
+        }
+        __jule_Slice<Item> _new;
+        // Jule runtime may allocate the new memory with a different capacity,
+        // and initialize default values differently. So we have to allocate
+        // memory with the exact size, because we do not know how to initialize
+        // unused sections like Jule runtime.
+        _new.alloc_new(this->_len + items._len, this->_len + items._len);
+        // Copy items before moving or deallocating this slice in case items
+        // aliases this->_slice (use-after-free). See issue #190.
         (void)std::copy(items._slice, items._slice + items._len,
-                        this->_slice + this->_len);
-        this->_len += items._len;
+                        _new._slice + this->_len);
+        (void)std::move(this->_slice, this->_slice + this->_len, _new._slice);
+        this->dealloc();
+        this->__get_copy(_new);
     }
 
     constexpr __jule_Bool operator==(const std::nullptr_t) const noexcept {
