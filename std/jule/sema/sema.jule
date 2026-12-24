@@ -307,10 +307,10 @@ struct commonSemaMeta {
 	errors:            []log::Log   // Common error logs.
 	gstructs:          []&StructIns // Generic structs waiting to be checked.
 	comptimeTypeInfos: []&comptimeTypeInfo
-	refcache:          []&ReferenceStack    // Set of the checked reference stacks.
-	runtime:           &ImportInfo          // Implicitly imported "std/runtime" package.
-	mrc:               missingReturnChecker // General missing return statement checker.
-	flags:             int                  // General flags.
+	refcache:          map[uintptr]&ReferenceStack // Checked reference stacks, keyed by address.
+	runtime:           &ImportInfo                 // Implicitly imported "std/runtime" package.
+	mrc:               missingReturnChecker        // General missing return statement checker.
+	flags:             int                         // General flags.
 
 	// Types.
 	runtimeHint: &StructIns // runtime::Hint
@@ -3092,17 +3092,22 @@ impl sema {
 			message.WriteString(refersTo)!
 			message.WriteByte('\n')!
 		}
-		mut &cached := &self.meta.refcache
+		if self.meta.refcache == nil {
+			self.meta.refcache = make(map[uintptr]&ReferenceStack)
+		}
 		for (_, mut file) in self.files {
 			for (_, mut v) in file.Vars {
-				let mut refCheck: fn(mut &cached: *[]&ReferenceStack, mut r: &ReferenceStack, owner: string): (cycle: bool)
+				let mut refCheck: fn(mut cached: map[uintptr]&ReferenceStack, mut r: &ReferenceStack, owner: string): (cycle: bool)
 				&_refCheck := &refCheck // For closure.
 				refCheck = fn|mut cached, mut r, owner| {
 					// We already checked/checking this reference stack.
-					if slices::Contains(*cached, r) {
+					key := uintptr(r)
+					_, checked := cached[key]
+					if checked {
 						return false
 					}
-					*cached = append(*cached, r)
+					// The value keeps the stack alive, so its address cannot be reused.
+					cached[key] = r
 					n := message.Len()
 					mut i := 0
 					for i < r.Len(); i++ {
@@ -3145,7 +3150,7 @@ impl sema {
 					}
 					return false
 				}
-				if refCheck(cached, v.Refers, v.AST.Name) {
+				if refCheck(self.meta.refcache, v.Refers, v.AST.Name) {
 					self.pushErr(v.AST.Token, "illegal cross cycle in declaration:\n"+message.String())
 					return
 				}
