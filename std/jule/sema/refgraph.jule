@@ -1,0 +1,135 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Returns the reference stack of the referred define, nil if it has no stack.
+fn refStackOf(mut ref: any): &ReferenceStack {
+	match type ref {
+	| &StructIns:
+		return ref.(&StructIns).Refers
+	| &FuncIns:
+		return ref.(&FuncIns).Refers
+	| &Var:
+		return ref.(&Var).Refers
+	|:
+		return nil
+	}
+}
+
+// Set of variables in insertion order.
+struct varSet {
+	vars: []&Var
+	seen: map[uintptr]bool // Addresses of the variables, made on the first add.
+}
+
+impl varSet {
+	fn add(mut *self, mut v: &Var) {
+		if self.seen == nil {
+			self.seen = make(map[uintptr]bool)
+		}
+		key := uintptr(v)
+		_, exist := self.seen[key]
+		if !exist {
+			self.seen[key] = true
+			self.vars = append(self.vars, v)
+		}
+	}
+}
+
+// Node of a reference stack in the reference graph.
+struct refNode {
+	stack:   &ReferenceStack // Keeps the stack alive, so its address cannot be reused.
+	index:   int             // Visiting order of the node.
+	low:     int             // Lowest index reachable from the node.
+	comp:    int             // Component of the node, zero until it is completed.
+	globals: []&Var          // Global variables which are reachable from the component.
+}
+
+// Strongly connected components of the reference graph, by Tarjan's algorithm.
+// Completed components are kept, so the next packages do not visit them again.
+struct refGraph {
+	nodes:   map[uintptr]&refNode // Nodes by the address of the reference stack.
+	pending: []&refNode           // Visited nodes of incomplete components.
+	comps:   int                  // Count of the completed components.
+	cyclic:  map[uintptr]bool     // Variables which refer to themselves, by address.
+}
+
+impl refGraph {
+	// Visits all of the stacks reachable from r and returns the node of r.
+	fn visit(mut *self, mut r: &ReferenceStack): &refNode {
+		if self.nodes == nil {
+			self.nodes = make(map[uintptr]&refNode)
+			self.cyclic = make(map[uintptr]bool)
+		}
+		key := uintptr(r)
+		mut node, visited := self.nodes[key]
+		if visited {
+			return node
+		}
+		node = &refNode{stack: r, index: len(self.nodes) + 1}
+		node.low = node.index
+		self.nodes[key] = node
+		top := len(self.pending)
+		self.pending = append(self.pending, node)
+		mut i := 0
+		for i < r.Len(); i++ {
+			mut next := refStackOf(r.At(i))
+			if next == nil {
+				continue
+			}
+			mut m := self.visit(next)
+			// A node without component is still pending.
+			if m.comp == 0 && m.low < node.low {
+				node.low = m.low
+			}
+		}
+		if node.low == node.index {
+			self.complete(top)
+		}
+		return node
+	}
+
+	// Completes the component which is on the pending list from the top index.
+	fn complete(mut *self, top: int) {
+		mut members := self.pending[top:]
+		self.comps++
+		for (_, mut m) in members {
+			m.comp = self.comps
+		}
+
+		// Collect the globals which are reachable from the component.
+		// Components of the successors are already completed.
+		let mut globals: varSet
+		for (_, mut m) in members {
+			mut i := 0
+			for i < m.stack.Len(); i++ {
+				mut ref := m.stack.At(i)
+				mut next := refStackOf(ref)
+				if next == nil {
+					continue
+				}
+				mut succ := self.nodes[uintptr(next)]
+				match type ref {
+				| &Var:
+					mut v := ref.(&Var)
+					if succ.comp == self.comps {
+						// The variable is reachable from itself.
+						self.cyclic[uintptr(v)] = true
+					}
+					if v.Scope == nil {
+						globals.add(v)
+					}
+				}
+				if succ.comp != self.comps {
+					for (_, mut v) in succ.globals {
+						globals.add(v)
+					}
+				}
+			}
+		}
+		for (_, mut m) in members {
+			m.globals = globals.vars
+		}
+		self.pending = self.pending[:top]
+	}
+}

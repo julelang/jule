@@ -307,10 +307,10 @@ struct commonSemaMeta {
 	errors:            []log::Log   // Common error logs.
 	gstructs:          []&StructIns // Generic structs waiting to be checked.
 	comptimeTypeInfos: []&comptimeTypeInfo
-	refcache:          map[uintptr]&ReferenceStack // Checked reference stacks, keyed by address.
-	runtime:           &ImportInfo                 // Implicitly imported "std/runtime" package.
-	mrc:               missingReturnChecker        // General missing return statement checker.
-	flags:             int                         // General flags.
+	refs:              refGraph             // Reference graph for initialization cycles and order.
+	runtime:           &ImportInfo          // Implicitly imported "std/runtime" package.
+	mrc:               missingReturnChecker // General missing return statement checker.
+	flags:             int                  // General flags.
 
 	// Types.
 	runtimeHint: &StructIns // runtime::Hint
@@ -3082,78 +3082,69 @@ impl sema {
 		}
 	}
 
-	// Check initialization cycles for global variables.
-	fn checkInitializationCycles(mut &self) {
-		mut message := new(strings::Builder)
-		pushIllegalCycleError := fn(v1: string, v2: string) {
-			const Padding = 7
-			refersTo := log::Logf("@ refers to @", v1, v2)
+	// Writes the trace of references from r to the global variable v, searching
+	// only the stacks of the given component. Reports whether v is reached.
+	fn traceCycle(mut &self, mut message: &strings::Builder, mut visited: map[uintptr]bool,
+		mut r: &ReferenceStack, owner: string, v: &Var, comp: int): bool {
+		const Padding = 7
+		key := uintptr(r)
+		_, checked := visited[key]
+		if checked || self.meta.refs.visit(r).comp != comp {
+			return false
+		}
+		visited[key] = true
+		n := message.Len()
+		mut i := 0
+		for i < r.Len(); i++ {
+			mut ref := r.At(i)
+			mut name := ""
+			match type ref {
+			| &StructIns:
+				name = ref.(&StructIns).Decl.AST.Name
+			| &FuncIns:
+				name = ref.(&FuncIns).Decl.AST.Name
+			| &Var:
+				name = ref.(&Var).AST.Name
+			}
+			mut next := refStackOf(ref)
+			if next == nil {
+				continue
+			}
+			// Push trace.
 			message.WriteString(strings::Repeat(" ", Padding))!
-			message.WriteString(refersTo)!
+			message.WriteString(log::Logf("@ refers to @", owner, name))!
 			message.WriteByte('\n')!
+			match type ref {
+			| &Var:
+				if ref.(&Var) == v {
+					return true
+				}
+			}
+			if self.traceCycle(message, visited, next, name, v, comp) {
+				return true
+			}
+			unsafe { message.SetBuf(message.Buf()[:n]) } // Pop last trace.
 		}
-		if self.meta.refcache == nil {
-			self.meta.refcache = make(map[uintptr]&ReferenceStack)
-		}
+		return false
+	}
+
+	// Checks initialization cycles of global variables and collects
+	// the globals which are needed to initialize each of them.
+	fn checkInitializationCycles(mut &self) {
 		for (_, mut file) in self.files {
 			for (_, mut v) in file.Vars {
-				let mut refCheck: fn(mut cached: map[uintptr]&ReferenceStack, mut r: &ReferenceStack, owner: string): (cycle: bool)
-				&_refCheck := &refCheck // For closure.
-				refCheck = fn|mut cached, mut r, owner| {
-					// We already checked/checking this reference stack.
-					key := uintptr(r)
-					_, checked := cached[key]
-					if checked {
-						return false
-					}
-					// The value keeps the stack alive, so its address cannot be reused.
-					cached[key] = r
-					n := message.Len()
-					mut i := 0
-					for i < r.Len(); i++ {
-						mut ref := r.At(i)
-						match type ref {
-						| &StructIns:
-							mut s := ref.(&StructIns)
-							if r == s.Refers {
-								break
-							}
-							pushIllegalCycleError(owner, s.Decl.AST.Name) // Push trace.
-							if unsafe { (*_refCheck)(cached, s.Refers, s.Decl.AST.Name) } {
-								return true
-							}
-						| &FuncIns:
-							mut f := ref.(&FuncIns)
-							if r == f.Refers {
-								break
-							}
-							pushIllegalCycleError(owner, f.Decl.AST.Name) // Push trace.
-							if unsafe { (*_refCheck)(cached, f.Refers, f.Decl.AST.Name) } {
-								return true
-							}
-						| &Var:
-							mut v2 := ref.(&Var)
-							pushIllegalCycleError(owner, v2.AST.Name) // Push trace.
-							if v2 == v {
-								return true
-							}
-							if unsafe { (*_refCheck)(cached, v2.Refers, v2.AST.Name) } {
-								return true
-							}
-							// Global variable v needs to global variable v2 for initialization.
-							// So add v2 to v.Depends for correct collection of dependencies.
-							if v2.Scope == nil && !v.depended(v2) {
-								v.Depends = append(v.Depends, v2)
-							}
-						}
-						unsafe { message.SetBuf(message.Buf()[:n]) } // Pop last trace.
-					}
-					return false
-				}
-				if refCheck(self.meta.refcache, v.Refers, v.AST.Name) {
+				mut node := self.meta.refs.visit(v.Refers)
+				_, cycle := self.meta.refs.cyclic[uintptr(v)]
+				if cycle {
+					mut message := new(strings::Builder)
+					mut visited := make(map[uintptr]bool)
+					self.traceCycle(message, visited, v.Refers, v.AST.Name, v, node.comp)
 					self.pushErr(v.AST.Token, "illegal cross cycle in declaration:\n"+message.String())
 					return
 				}
+				// Variable v needs these globals for initialization.
+				// So add them to v.Depends for correct collection of dependencies.
+				v.Depends = append(v.Depends, node.globals...)
 			}
 		}
 	}

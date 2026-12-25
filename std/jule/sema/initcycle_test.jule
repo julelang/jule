@@ -1,0 +1,79 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/jule/parser"
+use "std/jule/token"
+use "std/testing"
+
+// Codes with initialization cycles. The variables which refer to the same
+// function are checked in different declaration orders.
+let sharedCycleTests = [
+	"fn f(): int { return q }\nlet a: int = f()\nlet q: int = f()",
+	"fn f(): int { return q }\nlet q: int = f()\nlet a: int = f()",
+	"fn f(): int { return p + q }\nlet a: int = f()\nlet p: int = 1\nlet q: int = f()",
+	"fn f(): int { return g() }\nfn g(): int { return f() + q }\nlet a: int = f()\nlet q: int = g()",
+]
+
+// Codes without cycles. All of the variables except "q" need "q".
+let sharedOrderTests = [
+	"fn f(): int { return q }\nlet a: int = f()\nlet b: int = f()\nlet q: int = 1",
+	"fn f(n: int): int { if n > 0 { return f(n - 1) }\nreturn q }\nlet a: int = f(1)\nlet b: int = f(1)\nlet q: int = 1",
+	"fn f(n: int): int { if n > 0 { return g(n - 1) }\nreturn q }\nfn g(n: int): int { return f(n) }\nlet a: int = f(1)\nlet b: int = g(1)\nlet q: int = 1",
+	"fn f(): int { return q }\nfn g(): int { return f() }\nlet a: int = f()\nlet b: int = g()\nlet c: int = f() + a\nlet q: int = 1",
+]
+
+// Returns the file table of the code and the first error message.
+fn analyzeInitCode(t: &testing::T, code: string): (&SymTab, string) {
+	mut fs := token::FileSet.New("/jule/sema/initcycle")
+	fs.ID = 0
+	fs.Fill([]byte(code))
+	mut tokens, errors := token::AppendAll(nil, fs, parser::TokenOptions)
+	if len(errors) > 0 {
+		t.Errorf("lexer issue: {}", errors[0].Text)
+		return nil, ""
+	}
+	mut finfo := parser::ParseFile(fs, tokens)
+	if len(finfo.Errors) > 0 {
+		t.Errorf("parser issue: {}", finfo.Errors[0].Text)
+		return nil, ""
+	}
+	mut table, logs := AnalyzeFile(finfo.AST, &testImporter{filesets: [fs]}, Default)
+	if len(logs) > 0 {
+		return table, logs[0].Text
+	}
+	return table, ""
+}
+
+#test
+fn testSharedReferenceCycles(t: &testing::T) {
+	for i, code in sharedCycleTests {
+		_, err := analyzeInitCode(t, code)
+		if err == "" {
+			t.Errorf("#{} initialization cycle is not detected", i)
+		}
+	}
+}
+
+#test
+fn testSharedReferenceDepends(t: &testing::T) {
+	for i, code in sharedOrderTests {
+		mut table, err := analyzeInitCode(t, code)
+		if err != "" {
+			t.Errorf("#{} unexpected error: {}", i, err)
+			continue
+		}
+		for _, v in table.Vars {
+			if v.AST.Name == "q" {
+				continue
+			}
+			mut found := false
+			for _, d in v.Depends {
+				found = found || d.AST.Name == "q"
+			}
+			if !found {
+				t.Errorf("#{} variable {} does not depend on q", i, v.AST.Name)
+			}
+		}
+	}
+}
