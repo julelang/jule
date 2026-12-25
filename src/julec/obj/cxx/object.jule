@@ -991,13 +991,58 @@ impl ObjectCoder {
 		self.structureOperators(s, DeclOnly)
 	}
 
-	fn structureDecl(mut &self, mut s: &sema::Struct) {
+	// Declares the instances of the structure which the instance type contains by value.
+	fn containedStructureDecls(mut &self, mut t: &sema::Type, mut pending: map[uintptr]bool) {
+		mut s := t.Struct()
+		if s != nil {
+			self.orderedStructureInsDecl(s, pending)
+			// External structures may contain their generics by value.
+			if s.Decl.AST.Flags&ast::F_EXTERN != 0 {
+				for (_, mut g) in s.Generics {
+					self.containedStructureDecls(g.Type, pending)
+				}
+			}
+			return
+		}
+		mut a := t.Array()
+		if a != nil {
+			self.containedStructureDecls(a.Value, pending)
+		}
+	}
+
+	// Declares the instance if it is pending. C++ needs complete types for fields,
+	// so the instances which it contains by value are declared first.
+	// The order of the generic structures is not enough for this, for example,
+	// Box[S] comes after S, and S comes after Box[int].
+	fn orderedStructureInsDecl(mut &self, mut s: &sema::StructIns, mut pending: map[uintptr]bool) {
+		key := uintptr(s)
+		_, exist := pending[key]
+		if !exist {
+			return
+		}
+		delete(pending, key)
+		for (_, mut f) in s.Fields {
+			self.containedStructureDecls(f.Type, pending)
+		}
+		self.structureInsDecl(s)
+	}
+
+	fn structureDecl(mut &self, mut s: &sema::Struct, mut pending: map[uintptr]bool) {
 		for (_, mut ins) in s.Instances {
-			self.structureInsDecl(ins)
+			self.orderedStructureInsDecl(ins, pending)
 		}
 	}
 
 	fn structureDecls(mut &self) {
+		// Instances which are not declared yet.
+		mut pending := make(map[uintptr]bool)
+		for (_, mut s) in self.ir.Ordered.Structs {
+			if s.AST.Token != nil || s.AST.Flags&obj::F_GENERIC_RUNTIME_IMPL != 0 {
+				for (_, mut ins) in s.Instances {
+					pending[uintptr(ins)] = true
+				}
+			}
+		}
 		mut seen := false
 		for (_, mut s) in self.ir.Ordered.Structs {
 			if s.AST.Token != nil {
@@ -1005,7 +1050,7 @@ impl ObjectCoder {
 					seen = true
 					continue
 				}
-				self.structureDecl(s)
+				self.structureDecl(s, pending)
 				self.write("\n")
 			}
 		}
@@ -1018,7 +1063,7 @@ impl ObjectCoder {
 			if s.AST.Flags&obj::F_GENERIC_RUNTIME_IMPL == 0 {
 				continue
 			}
-			self.structureDecl(s)
+			self.structureDecl(s, pending)
 			self.write("\n")
 		}
 	}

@@ -1,0 +1,42 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Instances of generic structures which contain each other by value.
+// Declarations of such structures depend on each other, instances do not.
+
+struct Box[T] {
+	x: T
+}
+
+struct Twin[T] {
+	a: [2]T
+}
+
+struct BoxUser {
+	b: Box[int]
+}
+
+struct Wrap[T] {
+	x: T
+}
+
+type NamedBox: Box[int]
+
+struct NamedUser {
+	b: NamedBox
+}
+
+fn testNestedInstances() {
+	s := Box[Box[int]]{x: Box[int]{x: 1}}
+	u := Box[BoxUser]{x: BoxUser{b: Box[int]{x: 2}}}
+	mut w := Box[Wrap[Box[int]]]{}
+	w.x.x.x = 3
+	mut t := Twin[Twin[int]]{}
+	t.a[1].a[1] = 4
+	mut n := Box[NamedUser]{}
+	n.x.b.x = 5
+	if s.x.x != 1 || u.x.b.x != 2 || w.x.x.x != 3 || t.a[1].a[1] != 4 || n.x.b.x != 5 {
+		panic("nested generic instances")
+	}
+}
