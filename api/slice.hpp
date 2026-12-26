@@ -76,6 +76,21 @@ public:
         return slice;
     }
 
+    // Returns a non-owning view of the elements of the initializer list,
+    // without any heap allocation. The backing array of the list lives only
+    // until the end of the full-expression, so the returned slice and its
+    // copies must not outlive it. Also the elements must not be mutated.
+    // The compiler uses this for the operands of the built-in append function,
+    // which only reads them.
+    static __jule_Slice<Item> borrow(std::initializer_list<Item> src) noexcept {
+        __jule_Slice<Item> slice;
+        slice.data.alloc = const_cast<Item *>(src.begin());
+        slice._slice = slice.data.alloc;
+        slice._len = static_cast<__jule_Int>(src.size());
+        slice._cap = slice._len;
+        return slice;
+    }
+
     __jule_Slice(void) = default;
     __jule_Slice(const std::nullptr_t) : __jule_Slice() {}
 

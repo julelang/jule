@@ -1490,11 +1490,18 @@ impl exprCoder {
 	}
 
 	fn slice(mut &self, mut m: &sema::SliceExpr) {
+		self.sliceLit(m, "make")
+	}
+
+	// Writes the slice literal m, constructed by the static method ctor of the slice type.
+	fn sliceLit(mut &self, mut m: &sema::SliceExpr, ctor: string) {
 		// Using initializer list for slice literal is more efficient than manually initializing.
 		// C++ compiler compiles more slow when we use manual initialization.
 		// On runtime, there is no notable performance impact using of initializer lists.
 		self.oc.tc.asSlice(&self.oc.Buf, m.ElemType)
-		self.oc.write("::make({")
+		self.oc.write("::")
+		self.oc.write(ctor)
+		self.oc.write("({")
 		for i in m.Elems {
 			if i > 0 {
 				self.oc.write(", ")
@@ -2010,7 +2017,14 @@ impl exprCoder {
 		self.oc.write("(")
 		self.possibleRefExpr(m.Dest.Model)
 		self.oc.write(",")
-		self.possibleRefExpr(m.Elements.Model)
+		match type m.Elements.Model {
+		| &sema::SliceExpr:
+			// The memappend function only reads the elements and does not retain
+			// them, so a temporary slice does not need a heap allocation.
+			self.sliceLit(m.Elements.Model.(&sema::SliceExpr), "borrow")
+		|:
+			self.possibleRefExpr(m.Elements.Model)
+		}
 		self.oc.write(")")
 	}
 
