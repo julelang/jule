@@ -20,7 +20,7 @@ extern unsafe fn CreateProcessW(*c::Wchar, *c::Wchar, *unsafe, *unsafe, c::Int, 
 extern unsafe fn ZeroMemory(*unsafe, uintptr)
 extern unsafe fn TerminateProcess(pid: extern.HANDLE, code: int): bool
 extern unsafe fn GetExitCodeProcess(extern.HANDLE, mut *extern.DWORD): bool
-extern unsafe fn WaitForSingleObject(extern.HANDLE, u32)
+extern unsafe fn WaitForSingleObject(extern.HANDLE, u32): u32
 
 struct startupInfo {
 	cb:              u32
@@ -51,6 +51,11 @@ struct processInformation {
 }
 
 const (
+	_WAIT_ABANDONED = 0x00000080
+	_WAIT_OBJECT_0  = 0x00000000
+	_WAIT_TIMEOUT   = 0x00000102
+	_WAIT_FAILED    = u32(0xFFFFFFFF)
+
 	_CREATE_UNICODE_ENVIRONMENT = 0x00000400
 	_HANDLE_FLAG_INHERIT        = 0x00000001
 	_STARTF_USESTDHANDLES       = 0x00000100
@@ -133,10 +138,16 @@ impl Cmd {
 	}
 
 	fn wait(*self)!: int {
-		unsafe { extern.WaitForSingleObject(extern.HANDLE(self.attrs.hProcess), windows::INFINITE) }
+		waitRes := unsafe { extern.WaitForSingleObject(extern.HANDLE(self.attrs.hProcess), windows::INFINITE) }
+		if waitRes == _WAIT_FAILED {
+			throw sys::GetLastErrno()
+		}
 		mut exitCode := unsafe { extern.DWORD(0) }
 		unsafe {
-			extern.GetExitCodeProcess(extern.HANDLE(self.attrs.hProcess), &exitCode)
+			ok := extern.GetExitCodeProcess(extern.HANDLE(self.attrs.hProcess), &exitCode)
+			if !ok {
+				throw sys::GetLastErrno()
+			}
 			sys::CloseHandle(sys::Handle(self.attrs.hProcess))?
 		}
 		self.attrs.hProcess = 0
