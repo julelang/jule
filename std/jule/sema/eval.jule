@@ -1332,7 +1332,7 @@ impl eval {
 		return
 	}
 
-	fn slicingArr(mut *self, s: &ast::SlicingExpr, mut v: &Value, c: &Value) {
+	fn slicingArray(mut *self, s: &ast::SlicingExpr, mut v: &Value, c: &Value) {
 		if c != nil {
 			self.pushErr(s.Token, "type @ does not support 3-index slice", v.Type.String())
 		}
@@ -1358,17 +1358,13 @@ impl eval {
 			return
 		}
 
-		if l == nil || r == nil {
-			v.Constant = nil
-			v.untyped = false
-			return
-		}
-
 		if c != nil {
 			self.pushErr(s.Token, "type @ does not support 3-index slice", v.Type.String())
 		}
 
-		if l.IsConst() && r.IsConst() {
+		if l.IsConst() && r == nil ||
+			l == nil && r.IsConst() ||
+			l.IsConst() && r.IsConst() {
 			left := l.Constant.AsI64()
 			if left < 0 {
 				return
@@ -1397,7 +1393,7 @@ impl eval {
 		// NOTE: catch 3-index slicing expressions if type does not support it.
 		match {
 		| v.Type.Array() != nil:
-			self.slicingArr(s, v, c)
+			self.slicingArray(s, v, c)
 			return
 		| v.Type.Slice() != nil:
 			return
