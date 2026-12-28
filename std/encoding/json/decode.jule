@@ -411,6 +411,10 @@ impl decoder {
 		}
 		// Consider string and dynamic JSON value types as quoted. Directly assign string as key.
 		const quoted = keyT.Kind() == comptime::String || keyT == valueT || keyT == stringT
+		// Create new map if map is nil.
+		if *v == nil {
+			*v = make(Map)
+		}
 		for {
 			// Read opening " of string key or closing }.
 			self.skipSpace()?
@@ -444,9 +448,6 @@ impl decoder {
 				if intrinsic::Unlikely(!ok) {
 					throw errors::New("json: invalid value for type " + keyT.String() + ": " + unsafe::BytesString(keylit))
 				}
-				if *v == nil {
-					*v = Map{} // create new map
-				}
 				const match {
 				| keyT == valueT:
 					(*v)[String(s)] = value
@@ -473,9 +474,6 @@ impl decoder {
 					decodeUint(&keyV, key)?
 				|:
 					panic("json: unimplemented type, this panic call should be unreachable")
-				}
-				if *v == nil {
-					*v = Map{} // Create new empty map.
 				}
 				(*v)[keyV] = value
 			}
