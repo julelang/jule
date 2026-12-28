@@ -1,0 +1,124 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/testing"
+
+const commonModPath = "/jule/tests/jule.mod"
+
+struct parseTest {
+	content: string
+	err:     string
+	mod:     Mod
+}
+
+let mut parseTests: []parseTest = [
+	// Valid modules.
+	{
+		content: "module\tfoo",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "\tmodule\tfoo",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "   module\t  foo",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "module  foo",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "module  foo\n",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "module  foo\n\n",
+		err:     "",
+		mod: Mod{
+			Name: "foo",
+			Path: commonModPath,
+		},
+	},
+	{
+		content: "module  öüçşğ\n\n",
+		err:     "",
+		mod: Mod{
+			Name: "öüçşğ",
+			Path: commonModPath,
+		},
+	},
+
+	// Invalid modules.
+	{
+		content: "module foo\n\nmodule foo",
+		err:     "repeated `module` declaration",
+	},
+	{
+		content: "\tmodule ",
+		err:     "missing module name after `module`",
+	},
+	{
+		content: "abcd",
+		err:     "invalid content in the module file, expected a line starting with `module`",
+	},
+	{
+		content: "",
+		err:     "module file must be have name",
+	},
+	{
+		content: "  ",
+		err:     "module file must be have name",
+	},
+]
+
+#test
+fn testParse(t: &testing::T) {
+	let mut options: ParseOptions
+	for i, test in parseTests {
+		m, logs := Parse(commonModPath, []byte(test.content), options)
+		match {
+		| len(logs) > 0 && test.err == "":
+			t.Errorf("#{} unexpected error log: {}", i, logs[0].Text)
+			continue
+		| len(logs) == 0 && test.err != "":
+			t.Errorf("#{} expected error, found success", i)
+			continue
+		| len(logs) > 1 && test.err != "":
+			t.Errorf("#{} expected error but found more than one", i)
+			continue
+		| test.err != "" && logs[0].Text != test.err:
+			t.Errorf("#{} unexpected error message: {}", i, logs[0].Text)
+			continue
+		}
+		if test.err != "" {
+			continue
+		}
+		if *m != test.mod {
+			t.Errorf("#{} unexpected module result", i)
+			continue
+		}
+	}
+}

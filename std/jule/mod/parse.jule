@@ -99,7 +99,20 @@ impl parser {
 	// module <name>
 	#disable nilptr
 	fn parseModule(mut *self, mut line: string) {
-		line = strings::Trim(line[len("module"):], spaces)
+		if self.mod.Name != "" {
+			self.pushErr("repeated `module` declaration")
+			return
+		}
+		line = line[len("module"):]
+		if len(line) == 0 {
+			self.pushErr("missing module name after `module`")
+			return
+		}
+		line, n := trimSpace(line)
+		if n == 0 { // No separator for the module name.
+			self.pushErr("invalid content in the module file, expected a line starting with `module`")
+			return
+		}
 		if len(line) == 0 {
 			self.pushErr("missing module name after `module`")
 			return
@@ -220,4 +233,14 @@ fn isDigit(ch: rune): bool {
 
 fn isSpace(ch: rune): bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+fn trimSpace(s: string): (string, int) {
+	for i, r in s {
+		if !isSpace(r) {
+			rs := s[i:]
+			return rs, len(s) - len(rs)
+		}
+	}
+	return "", len(s)
 }
