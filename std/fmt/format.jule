@@ -96,18 +96,18 @@ fn bprintf(fmt: string, args: ...any): string {
 	mut i, mut j := 0, 0
 	let mut buf: strings::Builder
 	for i < len(fmt) {
-		mut r, mut size := utf8::DecodeRuneString(fmt[i:])
-		i += size
-		match r {
+		mut b := fmt[i]
+		i++
+		match b {
 		| '{':
 			if i >= len(fmt) {
 				buf.WriteString("{!MISSING-CLOSE}")!
 				break
 			}
 			k := i
-			r, size = utf8::DecodeRuneString(fmt[i:])
-			i += size
-			match r {
+			b = fmt[i]
+			i++
+			match b {
 			| '{': // {{
 				buf.WriteByte('{')!
 			| '}': // {}
@@ -122,23 +122,23 @@ fn bprintf(fmt: string, args: ...any): string {
 				i = argIndex(fmt, k, &buf, &j, args...)
 			|:
 				buf.WriteString("{!MISSING-CLOSE}")!
-				buf.WriteRune(r)!
+				buf.WriteByte(b)!
 			}
 		| '}':
 			if i >= len(fmt) {
 				buf.WriteString("{!EXTRA-CLOSE}")!
 				break
 			}
-			r, size = utf8::DecodeRuneString(fmt[i:])
-			i += size
-			if r != '}' {
+			b = fmt[i]
+			i++
+			if b != '}' {
 				buf.WriteString("{!EXTRA-CLOSE}")!
-				buf.WriteRune(r)!
+				buf.WriteByte(b)!
 			} else { // '}}'
 				buf.WriteByte('}')!
 			}
 		|:
-			buf.WriteRune(r)!
+			buf.WriteByte(b)!
 		}
 	}
 	return buf.String()
