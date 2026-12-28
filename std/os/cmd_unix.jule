@@ -10,8 +10,10 @@ use "std/internal/os/unix"
 use "std/sys"
 use "std/unsafe"
 
-// Deprecated: Handle this macro in pure Jule.
+// Deprecated: Handle this macros in pure Jule.
 extern fn WEXITSTATUS(status: i32): int
+extern fn WIFSIGNALED(status: i32): int
+extern fn WTERMSIG(status: i32): int
 
 const invalidPid = -1
 
@@ -115,7 +117,10 @@ impl Cmd {
 			return stat
 		})?
 		self.attrs.pid = invalidPid
-		return extern.WEXITSTATUS(stat)
+		if extern.WIFSIGNALED(stat) != 0 {
+			return 128 + int(extern.WTERMSIG(stat))
+		}
+		return int(extern.WEXITSTATUS(stat))
 	}
 }
 
