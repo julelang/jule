@@ -184,6 +184,9 @@ impl pchan {
 	// Channel lock must be locked and it will not be released before return.
 	#disable nilptr
 	fn trySendImmediate(mut *self, mut &ok: *bool, mut &data: *T) {
+		if self.closed != 0 {
+			panic("runtime: send on closed channel")
+		}
 		// Check for a waiting receiver, if any.
 		// If we lucky, write data to the stack of the receiver and return.
 		mut recvp := self.recvq.dequeue()
@@ -205,7 +208,10 @@ impl pchan {
 	#disable nilptr
 	fn trySendBuffered(mut *self, mut &ok: *bool, mut &data: *T) {
 		// Enqueue data using lock-free MPMC queue.
-		enq, _ := self.queue.enqueue(data)
+		enq, closed := self.queue.enqueue(data)
+		if closed {
+			panic("runtime: send on closed channel")
+		}
 		// Enqueued, return.
 		if enq {
 			// Queue is not empty now, wake a receiver.
@@ -232,6 +238,9 @@ impl pchan {
 		// Check for a waiting receiver, if any.
 		// If we lucky, write data to the stack of the receiver and return.
 		self.lock.lock()
+		if self.closed != 0 {
+			panic("runtime: send on closed channel")
+		}
 		mut recvp := self.recvq.dequeue()
 		self.lock.unlock()
 		if recvp != nil {
