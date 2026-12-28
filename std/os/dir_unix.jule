@@ -18,7 +18,11 @@ fn readDir(path: string)!: (dirents: []DirEntry) {
 			break
 		}
 		name := unsafe { integ::BytePtrToString((*byte)(&dirent.Name[0])) }
-		mut stat := Stat(filepathlite::Join(path, name))?
+		// Check for useless names before allocating a string.
+		if name == "." || name == ".." {
+			continue
+		}
+		mut stat := Lstat(filepathlite::Join(path, name))?
 		dirents = append(dirents, DirEntry{
 			Name: name,
 			Stat: stat,
