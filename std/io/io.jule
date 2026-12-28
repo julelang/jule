@@ -406,8 +406,9 @@ fn WriteByte(mut w: Writer, b: byte)!: (n: int) {
 	return w.Write(unsafe::Slice(&b, 1, 1))?
 }
 
-// Reads from r until an error or EOF and returns the data it read.
+// Reads from r until EOF and returns the data it read.
 // A successful call throws no error.
+// If a non-EOF error appeared, throws it.
 fn ReadAll(mut r: Reader)!: []byte {
 	// Build slices of exponentially growing size,
 	// then copy into a perfectly-sized slice at the end.
@@ -423,10 +424,6 @@ fn ReadAll(mut r: Reader)!: []byte {
 	for {
 		n := r.Read(b[len(b):cap(b)]) catch {
 			if error == EOF {
-				break
-			}
-			// If any data was read, ignore the error and return the data.
-			if len(chunks) > 0 || len(b) > 0 {
 				break
 			}
 			throw error
