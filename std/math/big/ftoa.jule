@@ -425,14 +425,14 @@ fn roundShortest(mut &d: *decimal, &x: *float) {
 		l := lower.at(i)
 		u := upper.at(i)
 
-		// Okay to round down (truncate) if lower has a different digit
-		// or if lower is inclusive and is exactly the result of rounding
-		// down (i.e., and we have reached the final digit of lower).
-		okdown := l != m || inclusive && i+1 == len(lower.mant)
-
 		// Okay to round up if upper has a different digit and either upper
 		// is inclusive or upper is bigger than the result of rounding up.
-		okup := m != u && (inclusive || m+1 < u || i+1 < len(upper.mant))
+		// The last clause handles digits past upper's trimmed mantissa:
+		// upper.at(i) returns '0' there, but the true upper bound was
+		// determined by earlier digits, so rounding up is valid unless
+		// m == '9' (which would carry onto the exclusive upper bound).
+		// See also issue 264, and go.dev/issue/80206.
+		okup := m != u && (inclusive || m+1 < u || i+1 < len(upper.mant) || i >= len(upper.mant) && m < '9')
 
 		// If it's okay to do either, then round to the nearest one.
 		// If it's okay to do only one, do it.
