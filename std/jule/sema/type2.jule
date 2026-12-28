@@ -93,13 +93,16 @@ fn floatAssignable(kind: string, mut v: &Value): bool {
 	return _floatAssignable(f)
 }
 
+fn f64FitsI64(f: f64): bool { return math::Trunc(f) == f && f >= -0x1p63 && f < 0x1p63 }
+fn f64FitsU64(f: f64): bool { return math::Trunc(f) == f && f >= 0 && f < 0x1p64 }
+
 fn sigAssignable(kind: string, mut v: &Value): bool {
 	min := types::MinI(kind)
 	max := types::MaxI(kind)
 	match {
 	| v.Constant.IsF64():
 		x := v.Constant.ReadF64()
-		if x != math::Trunc(x) {
+		if !f64FitsI64(x) {
 			return false
 		}
 		return i64(x) >= min && i64(x) <= max
@@ -121,10 +124,7 @@ fn unsigAssignable(kind: string, mut v: &Value): bool {
 	match {
 	| v.Constant.IsF64():
 		x := v.Constant.ReadF64()
-		if x < 0 {
-			return false
-		}
-		if x != math::Trunc(x) {
+		if !f64FitsU64(x) {
 			return false
 		}
 		return u64(x) <= max
