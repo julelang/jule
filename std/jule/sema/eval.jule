@@ -4727,6 +4727,14 @@ impl binaryEval {
 
 		match {
 		| types::IsCmplx(prim.Kind):
+			// An untyped constant such as 18+6i has the default type cmplx128.
+			// It must adopt the type of a typed complex operand, but type analysis
+			// expects the typed operand on the left side. So swap them if needed.
+			if self.l.IsConst() && self.l.untyped &&
+				!self.r.untyped && types::IsCmplx(rp.Kind) {
+				self.l, self.r = self.r, self.l
+				self.lt, self.rt = self.rt, self.lt
+			}
 			return self.evalCmplx()
 		| types::IsCmplx(rp.Kind):
 			// Do not fall statement here for the case above.
@@ -4737,6 +4745,7 @@ impl binaryEval {
 			//	Because 10+6i literal is untyped cmplx128 by default.
 			//	To handle properly, always check the left operand first.
 			self.l, self.r = self.r, self.l
+			self.lt, self.rt = self.rt, self.lt
 			return self.evalCmplx()
 		| types::IsFloat(prim.Kind):
 			return self.evalFloat()
