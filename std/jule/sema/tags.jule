@@ -18,7 +18,7 @@ struct tagChecker {
 impl tagChecker {
 	fn getKey(mut *self, tag: string, mut &i: *int): string {
 		j := *i
-		for k, r in tag[*i:] {
+		for _, r in tag[*i:] {
 			if unicode::IsSpace(r) {
 				self.s.pushErrorFromLitError(self.f.AST.Tag, lit::Error{
 					Offset: self.off + *i,
@@ -27,7 +27,7 @@ impl tagChecker {
 				return ""
 			}
 			if r == ':' {
-				return tag[j : j+k]
+				return tag[j:*i]
 			}
 			*i += utf8::RuneLen(r)
 		}
@@ -87,6 +87,10 @@ impl tagChecker {
 			keyPos := i
 			key := self.getKey(tag, &i)
 			if key == "" {
+				self.s.pushErrorFromLitError(self.f.AST.Tag, lit::Error{
+					Offset: self.off + i,
+					Text:   "empty tag key",
+				})
 				return false
 			}
 			if i >= len(tag) {
@@ -114,6 +118,10 @@ impl tagChecker {
 			}
 			value := self.getValue(tag, &i)
 			if value == "" {
+				self.s.pushErrorFromLitError(self.f.AST.Tag, lit::Error{
+					Offset: self.off + i,
+					Text:   "empty tag value",
+				})
 				return false
 			}
 			_, exist := self.f.Tags[key]
@@ -159,7 +167,7 @@ impl tagChecker {
 		// add offset for removed leading special runes
 		self.off++ // for quote of literal
 
-		self.f.Tags = map[string]string{}
+		self.f.Tags = make(map[string]string)
 
 		ok = self.parseTags(tag)
 		return

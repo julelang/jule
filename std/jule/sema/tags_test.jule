@@ -12,6 +12,7 @@ use "std/testing"
 struct tagTest {
 	lit:  string
 	tags: map[string]string
+	ok:   bool
 }
 
 let tagTests = []tagTest([
@@ -20,36 +21,42 @@ let tagTests = []tagTest([
 		tags: map[string]string{
 			"foo": "bar",
 		},
+		ok: true,
 	},
 	{
 		lit: "`f_oo:\"bar\"`",
 		tags: map[string]string{
 			"f_oo": "bar",
 		},
+		ok: true,
 	},
 	{
 		lit: "\"foo:\\\"bar\\\"\"",
 		tags: map[string]string{
 			"foo": "bar",
 		},
+		ok: true,
 	},
 	{
 		lit: "`foo:\"\\u00E7\"`",
 		tags: map[string]string{
 			"foo": "ç",
 		},
+		ok: true,
 	},
 	{
 		lit: "\"foo:\\\"\\\\u00E7\\\"\"",
 		tags: map[string]string{
 			"foo": "ç",
 		},
+		ok: true,
 	},
 	{
 		lit: "\"foo:\\\"\\u00E7\\\"\"",
 		tags: map[string]string{
 			"foo": "ç",
 		},
+		ok: true,
 	},
 	{
 		lit: "`foo:\"bar\" baz:\"foo\"`",
@@ -57,12 +64,24 @@ let tagTests = []tagTest([
 			"foo": "bar",
 			"baz": "foo",
 		},
+		ok: true,
 	},
 	{
 		lit: "`fo34çöğ;)(9384#o:\"foo\"`",
 		tags: map[string]string{
 			"fo34çöğ;)(9384#o": "foo",
 		},
+		ok: true,
+	},
+	{
+		lit:  "`:foo`",
+		tags: nil,
+		ok:   false,
+	},
+	{
+		lit:  "`foo:\"\"`",
+		tags: nil,
+		ok:   true,
 	},
 ])
 
@@ -79,6 +98,7 @@ fn testTags(t: &testing::T) {
 	fs.ID = 0
 	mut tc := &tagChecker{
 		s: &sema{
+			meta: new(commonSemaMeta),
 			importer: &testImporter{
 				filesets: [fs],
 			},
@@ -89,7 +109,13 @@ fn testTags(t: &testing::T) {
 		f.AST.Tag.Kind = test.lit
 		ok := tc.check()
 		if !ok {
-			t.Errorf("#{} checking failed", i)
+			if test.ok {
+				t.Errorf("#{} checking failed", i)
+			}
+			continue
+		}
+		if !test.ok {
+			t.Errorf("#{} expected fail but success", i)
 			continue
 		}
 		if len(f.Tags) != len(test.tags) {
