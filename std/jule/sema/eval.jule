@@ -4386,14 +4386,7 @@ impl binaryEval {
 
 		mut ok := true
 
-		// Special case: complex numbers.
-		// Always use complex number type of the operand.
-		if lp.IsCmplx64() || lp.IsCmplx128() {
-			self.r.Type = self.l.Type
-			if self.r.IsConst() {
-				ok = castConstByType(self.e.s, self.op, self.l.Type, self.r)
-			}
-		} else if self.l.untyped && !self.r.untyped {
+		if self.l.untyped && !self.r.untyped {
 			self.l.Type = self.r.Type
 			if self.l.IsConst() {
 				ok = castConstByType(self.e.s, self.op, self.r.Type, self.l)
@@ -4425,28 +4418,50 @@ impl binaryEval {
 		}
 	}
 
-	fn checkModData(mut *self, mut v: &Value) {
-		if !v.IsConst() {
-			if v.Type.Prim() == nil || !types::IsInt(v.Type.Prim().Kind) {
+	// Checks an operand of the % operator. Untyped constants with an integral
+	// value, such as 2.0, are converted to integer constants.
+	fn checkModData(mut *self, mut v: &Value): bool {
+		prim := v.Type.Prim()
+		if !v.IsConst() || !v.untyped {
+			if !types::IsInt(prim.Kind) {
 				self.e.pushErr(self.op, "operator `%` is only defined for integer types")
+				return false
 			}
-			return
+			return true
 		}
 		match {
 		| sigAssignable(types::I64, v):
 			v.Constant.SetI64(v.Constant.AsI64())
+			if !types::IsInt(prim.Kind) {
+				v.Type = primInt
+			}
 		| unsigAssignable(types::U64, v):
 			v.Constant.SetU64(v.Constant.AsU64())
+			if !types::IsInt(prim.Kind) {
+				v.Type = primU64
+			}
 		|:
 			self.e.pushErr(self.op, "operator `%` is only defined for integer types")
+			return false
 		}
+		return true
 	}
 
-	fn mod(mut *self) {
-		self.checkModData(self.l)
-		self.checkModData(self.r)
+	fn mod(mut *self): bool {
+		return self.checkModData(self.l) && self.checkModData(self.r)
 	}
 
+	// Converts the untyped constant v to the type of the typed operand.
+	fn adoptType(mut *self, mut v: &Value, token: &token::Token, mut typed: &Value): bool {
+		// A complex constant cannot adopt a non-complex type.
+		if types::IsCmplx(v.Type.Prim().Kind) && !types::IsCmplx(typed.Type.Prim().Kind) {
+			self.e.s.pushCompatibilityError(typed.Type, v, self.op)
+			return false
+		}
+		return castConstByType(self.e.s, token, typed.Type, v)
+	}
+
+	// Checks compatibility of numeric operands, in any order.
 	fn numbersAreCompatible(mut *self): bool {
 		lk := self.l.Type.Prim().Kind
 		rk := self.r.Type.Prim().Kind
@@ -4455,58 +4470,22 @@ impl binaryEval {
 			return false
 		}
 
-		// Special case: complex numbers.
-		// They always needs extra effort to handle implicit castings.
-		if lk == types::Cmplx64 {
-			if self.r.IsConst() && self.r.untyped {
-				return castConstByType(self.e.s, self.rt, self.l.Type, self.r)
-			}
-			if rk != types::Cmplx64 {
-				self.e.s.pushCompatibilityError(self.l.Type, self.r, self.op)
-				return false
-			}
-			return true
+		// An untyped constant adopts the type of the typed operand.
+		if self.l.IsConst() && self.l.untyped && !self.r.untyped {
+			return self.adoptType(self.l, self.lt, self.r)
 		}
-		if lk == types::Cmplx128 {
-			if self.r.IsConst() && self.r.untyped {
-				return castConstByType(self.e.s, self.rt, self.l.Type, self.r)
-			}
-			if rk != types::Cmplx128 {
-				self.e.s.pushCompatibilityError(self.l.Type, self.r, self.op)
-				return false
-			}
+		if self.r.IsConst() && self.r.untyped && !self.l.untyped {
+			return self.adoptType(self.r, self.rt, self.l)
+		}
+		// Untyped operands are always compatible with each other.
+		if self.l.untyped && self.r.untyped {
 			return true
 		}
 
-		if self.l.IsConst() && self.l.untyped {
-			if !self.r.untyped {
-				return castConstByType(self.e.s, self.lt, self.r.Type, self.l)
-			}
-			return true
-		}
-		if lk == types::F32 {
-			if self.r.IsConst() && self.r.untyped {
-				return castConstByType(self.e.s, self.rt, self.l.Type, self.r)
-			}
-			if rk != types::F32 {
+		if types::IsFloat(lk) || types::IsCmplx(lk) {
+			if rk != lk {
 				self.e.s.pushCompatibilityError(self.l.Type, self.r, self.op)
 				return false
-			}
-			return true
-		}
-		if lk == types::F64 {
-			if self.r.IsConst() && self.r.untyped {
-				return castConstByType(self.e.s, self.rt, self.l.Type, self.r)
-			}
-			if rk != types::F64 {
-				self.e.s.pushCompatibilityError(self.l.Type, self.r, self.op)
-				return false
-			}
-			return true
-		}
-		if self.r.IsConst() && self.r.untyped {
-			if !self.l.untyped {
-				return castConstByType(self.e.s, self.rt, self.l.Type, self.r)
 			}
 			return true
 		}
@@ -4650,11 +4629,9 @@ impl binaryEval {
 		| token::SHR:
 			panic("sema: binary shifting operator handling failed")
 		| token::REM:
-			if !types::IsInt(self.r.Type.Prim().Kind) {
-				self.e.pushErr(self.op, "operator `@` requires integer operands, found `@` and `@`", self.op.Kind, self.l.Type.String(), self.r.Type.String())
+			if !self.mod() {
 				return nil
 			}
-			self.mod()
 			fall
 		| token::ADD
 		| token::SUB
@@ -4681,6 +4658,7 @@ impl binaryEval {
 		| token::GTR
 		| token::GEQ
 		| token::LEQ:
+			self.setTypeToGreater()
 			return &Value{
 				untyped: true,
 				Type:    primBool,
@@ -4693,7 +4671,9 @@ impl binaryEval {
 		| token::SHR:
 			panic("sema: binary shifting operator handling failed")
 		| token::REM:
-			self.mod()
+			if !self.mod() {
+				return nil
+			}
 			fall
 		| token::ADD
 		| token::SUB
@@ -4725,31 +4705,20 @@ impl binaryEval {
 			return nil
 		}
 
+		// A typed operand decides the kind of the operation. Between two untyped
+		// constants, the kind with the greater score does: int < float < complex.
+		mut kind := prim.Kind
+		if types::IsNum(prim.Kind) && types::IsNum(rp.Kind) && self.l.untyped &&
+			(!self.r.untyped || getUntypedCmpScore(rp.Kind) > getUntypedCmpScore(prim.Kind)) {
+			kind = rp.Kind
+		}
+
 		match {
-		| types::IsCmplx(prim.Kind):
-			// An untyped constant such as 18+6i has the default type cmplx128.
-			// It must adopt the type of a typed complex operand, but type analysis
-			// expects the typed operand on the left side. So swap them if needed.
-			if self.l.IsConst() && self.l.untyped &&
-				!self.r.untyped && types::IsCmplx(rp.Kind) {
-				self.l, self.r = self.r, self.l
-				self.lt, self.rt = self.rt, self.lt
-			}
+		| types::IsCmplx(kind):
 			return self.evalCmplx()
-		| types::IsCmplx(rp.Kind):
-			// Do not fall statement here for the case above.
-			// To handle both complex operand cases, this is needed.
-			//	In such expressions; r != 10+6i
-			//	If we swap operands, constant part comes first.
-			//	If type of r is cmplx64, type mismatch error appears.
-			//	Because 10+6i literal is untyped cmplx128 by default.
-			//	To handle properly, always check the left operand first.
-			self.l, self.r = self.r, self.l
-			self.lt, self.rt = self.rt, self.lt
-			return self.evalCmplx()
-		| types::IsFloat(prim.Kind):
+		| types::IsFloat(kind):
 			return self.evalFloat()
-		| types::IsInt(prim.Kind):
+		| types::IsInt(kind):
 			return self.evalInt()
 		|:
 			return nil
@@ -5604,8 +5573,11 @@ fn getUntypedCmpScore(k: string): int {
 	if types::IsFloat(k) {
 		return 2
 	}
-	if k == types::String {
+	if types::IsCmplx(k) {
 		return 3
+	}
+	if k == types::String {
+		return 4
 	}
 	return -1
 }
