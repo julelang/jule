@@ -340,6 +340,11 @@ impl parser {
 		}
 		mut group := make([]&ast::Var, 0, 1)
 		for next; next = scan.next(&stmt) {
+			if len(stmt.tokens) == 0 {
+				tok := scan.tokens[scan.pos-1]
+				self.pushErr(tok, "expected variable declaration, found `@`", tok.Kind)
+				continue
+			}
 			mut v := &ast::Var{
 				Token: tokens[0],
 				Flags: ast::F_CONST,
@@ -351,6 +356,9 @@ impl parser {
 		for (j, mut v) in group {
 			v.GroupIndex = j
 			v.Group = group
+		}
+		if len(group) == 0 {
+			return nil
 		}
 		return group[0]
 	}
