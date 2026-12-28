@@ -1037,7 +1037,7 @@ impl eval {
 		v.Type = m.Value
 	}
 
-	fn indexStr(mut *self, mut v: &Value, mut index: &Value, mut i: &ast::IndexExpr) {
+	fn indexString(mut *self, mut v: &Value, mut index: &Value, mut i: &ast::IndexExpr) {
 		v.Type = findBuiltinTypeAlias("byte").Type
 		v.Mutable = false
 		v.Lvalue = true
@@ -1046,7 +1046,9 @@ impl eval {
 			return
 		}
 
-		self.checkIntegerIndexByData(index, i.Index.Token)
+		if !self.checkIntegerIndexByData(index, i.Index.Token) {
+			return
+		}
 
 		v.untyped = v.IsConst()
 		if !index.IsConst() {
@@ -1058,7 +1060,7 @@ impl eval {
 		if v.untyped {
 			idx := index.Constant.AsI64()
 			s := v.Constant.ReadString()
-			if idx >= i64(len(s)) {
+			if idx < 0 || idx >= i64(len(s)) {
 				self.pushErr(i.Index.Token, "index @ is out of range for the string type with length @",
 					conv::FormatInt(idx, 10), conv::Itoa(len(s)))
 			} else {
@@ -1111,7 +1113,7 @@ impl eval {
 			prim := (*v).Type.Prim()
 			match {
 			| prim.IsString():
-				self.indexStr(*v, index, i)
+				self.indexString(*v, index, i)
 				return
 			}
 		| (*v).Type.comptimeRange() != nil:
