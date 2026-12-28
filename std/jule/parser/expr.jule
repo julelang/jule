@@ -512,11 +512,21 @@ impl exprBuilder {
 		match self.t.ID {
 		| token::COLON | token::SEP:
 			// Slicing expression.
-			for (self.t.ID == token::COLON || self.t.ID == token::SEP) && ncolons < len(colons) {
+			for ncolons < len(colons) && (self.t.ID == token::COLON || self.t.ID == token::SEP) {
 				colons[ncolons] = self.t
 				ncolons++
 				if self.t.ID == token::SEP {
+					// We found SEP, eventually breaks this loop because
+					// we reached to the maximum count of colons.
+					// Set colon token if there is enough space and advance to the next token.
+					if ncolons < len(colons) {
+						colons[ncolons] = self.t
+						self.next()
+					}
 					ncolons++
+					if ncolons >= len(colons) {
+						break
+					}
 				}
 				self.next()
 				if !self.eof() && self.t.ID != token::COLON && self.t.ID != token::SEP && self.t.ID != token::RBRACK {
