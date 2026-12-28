@@ -57,37 +57,29 @@ impl Const {
 	// Reads boolean data.
 	// Returns false if data is not boolean.
 	fn ReadBool(*self): bool {
-		if !self.IsBool() {
-			return false
-		}
-		return self.data.(bool)
+		x, _ := self.data.(bool)
+		return x
 	}
 
 	// Reads string data.
 	// Returns empty string if data is not string.
 	fn ReadString(*self): string {
-		if !self.IsString() {
-			return ""
-		}
-		return self.data.(string)
+		x, _ := self.data.(string)
+		return x
 	}
 
 	// Reads 64-bit floating-point data.
 	// Returns 0 if data is not 64-bit floating-point.
 	fn ReadF64(*self): f64 {
-		if !self.IsF64() {
-			return 0
-		}
-		return self.data.(f64)
+		x, _ := self.data.(f64)
+		return x
 	}
 
 	// Reads 128-bit floating-point complex data.
 	// Returns 0 if data is not 128-bit floating-point complex.
 	fn ReadCmplx128(*self): cmplx128 {
-		if !self.IsCmplx128() {
-			return 0
-		}
-		return self.data.(cmplx128)
+		x, _ := self.data.(cmplx128)
+		return x
 	}
 
 	//
@@ -145,17 +137,10 @@ impl Const {
 	// Reads data as 128-bit floating-point complex.
 	// Returns 0 if data is string, bool or which is not numeric.
 	fn AsCmplx128(*self): cmplx128 {
-		match type self.data {
-		| f64:
-			return cmplx(self.data.(f64), 0)
-		| big::Int:
-			f, _ := self.data.(big::Int).F64()
-			return cmplx(f, 0)
-		| cmplx128:
-			return self.data.(cmplx128)
-		|:
-			return 0
+		if self.IsCmplx128() {
+			return self.ReadCmplx128()
 		}
+		return cmplx(self.AsF64(), 0)
 	}
 
 	// Sets constant value from big-integer.
@@ -241,6 +226,53 @@ impl Const {
 		}
 	}
 
+	// Reports whether data is a number.
+	fn isNum(*self): bool {
+		return self.IsInt() || self.IsF64() || self.IsCmplx128()
+	}
+
+	// Orders self against x; r is -1, 0 or +1.
+	// Reports ok as false if operands are unordered:
+	// incompatible or unsupported types, or NaN.
+	//
+	// Integers are compared exactly with each other. If either
+	// operand is floating-point, both are compared as f64, so the
+	// fractional part of the floating-point operand is preserved.
+	fn order(*self, x: Const): (r: int, ok: bool) {
+		match {
+		| self.IsString() && x.IsString():
+			a := self.ReadString()
+			b := x.ReadString()
+			match {
+			| a < b:
+				return -1, true
+			| a > b:
+				return 1, true
+			|:
+				return 0, true
+			}
+		| self.IsInt() && x.IsInt():
+			a := self.data.(big::Int)
+			b := x.data.(big::Int)
+			return a.Cmp(&b), true
+		| (self.IsInt() || self.IsF64()) && (x.IsInt() || x.IsF64()):
+			a := self.AsF64()
+			b := x.AsF64()
+			match {
+			| a < b:
+				return -1, true
+			| a > b:
+				return 1, true
+			| a == b:
+				return 0, true
+			|:
+				return 0, false // NaN
+			}
+		|:
+			return 0, false
+		}
+	}
+
 	// Reports whether self and x are equals.
 	// Returns false if type is not supported.
 	fn EQL(*self, x: Const): bool {
@@ -249,175 +281,69 @@ impl Const {
 			return x.IsNil()
 		| self.IsBool():
 			return x.IsBool() && self.ReadBool() == x.ReadBool()
-		| self.IsString():
-			return x.IsString() && self.ReadString() == x.ReadString()
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				return a.Cmp(&b) == 0
-			}
-			if a.Sign() == -1 {
-				return a.I64() == x.AsI64()
-			}
-			return a.U64() == x.AsU64()
-		| self.IsF64():
-			return self.ReadF64() == x.AsF64()
-		| self.IsCmplx128():
-			return self.ReadCmplx128() == x.AsCmplx128()
+		| self.IsCmplx128() || x.IsCmplx128():
+			return self.isNum() && x.isNum() && self.AsCmplx128() == x.AsCmplx128()
 		|:
-			return false
+			r, ok := self.order(x)
+			return ok && r == 0
 		}
 	}
 
 	// Reports whether self less than x.
-	// Returns false if type is unsupported by operation.
-	//
-	// Supported types are:
-	//	- strings
-	//	- 64-bit signed integer
-	//	- 64-bit unsigned integer
-	//	- 64-bit floating-point
+	// Returns false if operands are unordered.
+	// Supported types are strings, integers and 64-bit floating-point.
 	fn LSS(*self, x: Const): bool {
-		match {
-		| self.IsString():
-			return x.IsString() && self.ReadString() < x.ReadString()
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				return a.Cmp(&b) == -1
-			}
-			if a.Sign() == -1 {
-				return a.I64() < x.AsI64()
-			}
-			return a.U64() < x.AsU64()
-		| self.IsF64():
-			return self.ReadF64() < x.AsF64()
-		|:
-			return false
-		}
+		r, ok := self.order(x)
+		return ok && r < 0
 	}
 
 	// Reports whether self less than or equals to x.
-	// Returns false if type is unsupported by operation.
-	//
-	// Supported types are:
-	//	- strings
-	//	- 64-bit signed integer
-	//	- 64-bit unsigned integer
-	//	- 64-bit floating-point
+	// Returns false if operands are unordered.
+	// Supported types are strings, integers and 64-bit floating-point.
 	fn LEQ(*self, x: Const): bool {
-		match {
-		| self.IsString():
-			return x.IsString() && self.ReadString() <= x.ReadString()
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				return a.Cmp(&b) <= 0
-			}
-			if a.Sign() == -1 {
-				return a.I64() <= x.AsI64()
-			}
-			return a.U64() <= x.AsU64()
-		| self.IsF64():
-			return self.ReadF64() <= x.AsF64()
-		|:
-			return false
-		}
+		r, ok := self.order(x)
+		return ok && r <= 0
 	}
 
 	// Reports whether self greater than x.
-	// Returns false if type is unsupported by operation.
-	//
-	// Supported types are:
-	//	- strings
-	//	- 64-bit signed integer
-	//	- 64-bit unsigned integer
-	//	- 64-bit floating-point
+	// Returns false if operands are unordered.
+	// Supported types are strings, integers and 64-bit floating-point.
 	fn GTR(*self, x: Const): bool {
-		match {
-		| self.IsString():
-			return x.IsString() && self.ReadString() > x.ReadString()
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				return a.Cmp(&b) > 0
-			}
-			if a.Sign() == -1 {
-				return a.I64() > x.AsI64()
-			}
-			return a.U64() > x.AsU64()
-		| self.IsF64():
-			return self.ReadF64() > x.AsF64()
-		|:
-			return false
-		}
+		r, ok := self.order(x)
+		return ok && r > 0
 	}
 
 	// Reports whether self greater than or equals to x.
-	// Returns false if type is unsupported by operation.
-	//
-	// Supported types are:
-	//	- strings
-	//	- 64-bit signed integer
-	//	- 64-bit unsigned integer
-	//	- 64-bit floating-point
+	// Returns false if operands are unordered.
+	// Supported types are strings, integers and 64-bit floating-point.
 	fn GEQ(*self, x: Const): bool {
-		match {
-		| self.IsString():
-			return x.IsString() && self.ReadString() >= x.ReadString()
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				return a.Cmp(&b) >= 0
-			}
-			if a.Sign() == -1 {
-				return a.I64() >= x.AsI64()
-			}
-			return a.U64() >= x.AsU64()
-		| self.IsF64():
-			return self.ReadF64() >= x.AsF64()
-		|:
-			return false
-		}
+		r, ok := self.order(x)
+		return ok && r >= 0
 	}
 
 	// Adds x's value to itself value.
 	// Reports whether operation is success.
 	fn ADD(mut *self, x: Const): bool {
-		match {
-		| self.IsString():
+		if self.IsString() {
 			if !x.IsString() {
 				return false
 			}
 			self.SetString(self.ReadString() + x.ReadString())
-		| self.IsCmplx128() || x.IsCmplx128():
-			a := self.AsCmplx128()
-			b := x.AsCmplx128()
-			self.SetCmplx128(a + b)
-		| self.IsF64():
-			self.SetF64(self.ReadF64() + x.AsF64())
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				let mut r: big::Int
-				r.Add(&a, &b)
-				self.SetInt(r)
-			} else {
-				// If x is not integer, it should be float.
-				if a.Sign() == -1 {
-					self.SetF64(self.AsF64() + x.AsF64())
-				} else {
-					self.SetF64(self.AsF64() + x.AsF64())
-				}
-			}
-		|:
+			return true
+		}
+		match {
+		| !self.isNum() || !x.isNum():
 			return false
+		| self.IsCmplx128() || x.IsCmplx128():
+			self.SetCmplx128(self.AsCmplx128() + x.AsCmplx128())
+		| self.IsF64() || x.IsF64():
+			self.SetF64(self.AsF64() + x.AsF64())
+		|:
+			a := self.data.(big::Int)
+			b := x.data.(big::Int)
+			let mut r: big::Int
+			r.Add(&a, &b)
+			self.SetInt(r)
 		}
 		return true
 	}
@@ -426,60 +352,38 @@ impl Const {
 	// Reports whether operation is success.
 	fn SUB(mut *self, x: Const): bool {
 		match {
-		| self.IsF64():
-			self.SetF64(self.ReadF64() - x.AsF64())
-		| self.IsCmplx128() || x.IsCmplx128():
-			a := self.AsCmplx128()
-			b := x.AsCmplx128()
-			self.SetCmplx128(a - b)
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				let mut r: big::Int
-				r.Sub(&a, &b)
-				self.SetInt(r)
-			} else {
-				// If x is not integer, it should be float.
-				if a.Sign() == -1 {
-					self.SetF64(self.AsF64() - x.AsF64())
-				} else {
-					self.SetF64(self.AsF64() - x.AsF64())
-				}
-			}
-		|:
+		| !self.isNum() || !x.isNum():
 			return false
+		| self.IsCmplx128() || x.IsCmplx128():
+			self.SetCmplx128(self.AsCmplx128() - x.AsCmplx128())
+		| self.IsF64() || x.IsF64():
+			self.SetF64(self.AsF64() - x.AsF64())
+		|:
+			a := self.data.(big::Int)
+			b := x.data.(big::Int)
+			let mut r: big::Int
+			r.Sub(&a, &b)
+			self.SetInt(r)
 		}
 		return true
 	}
 
-	// Multiplies x's value to c's value.
+	// Multiplies x's value to itself value.
 	// Reports whether operation is success.
 	fn MUL(mut *self, x: Const): bool {
 		match {
-		| self.IsF64():
-			self.SetF64(self.ReadF64() * x.AsF64())
-		| self.IsCmplx128() || x.IsCmplx128():
-			a := self.AsCmplx128()
-			b := x.AsCmplx128()
-			self.SetCmplx128(a * b)
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				let mut r: big::Int
-				r.Mul(&a, &b)
-				self.SetInt(r)
-			} else {
-				// If x is not integer, it should be float.
-				if a.Sign() == -1 {
-					self.SetF64(self.AsF64() * x.AsF64())
-				} else {
-					self.SetF64(self.AsF64() * x.AsF64())
-				}
-			}
-		|:
+		| !self.isNum() || !x.isNum():
 			return false
+		| self.IsCmplx128() || x.IsCmplx128():
+			self.SetCmplx128(self.AsCmplx128() * x.AsCmplx128())
+		| self.IsF64() || x.IsF64():
+			self.SetF64(self.AsF64() * x.AsF64())
+		|:
+			a := self.data.(big::Int)
+			b := x.data.(big::Int)
+			let mut r: big::Int
+			r.Mul(&a, &b)
+			self.SetInt(r)
 		}
 		return true
 	}
@@ -488,44 +392,23 @@ impl Const {
 	// Reports whether operation is success.
 	// Reports false if divided-by-zero.
 	//
-	// NOTICE
-	//	This operation makes constant value is floating-point.
+	// Integer by integer division is truncated and stays integer.
 	fn DIV(mut *self, x: Const): bool {
-		match {
-		| self.IsF64():
-			l := x.AsF64()
-			if l == 0 {
-				return false
-			}
-			self.SetF64(self.ReadF64() / l)
-		| self.IsCmplx128() || x.IsCmplx128():
-			a := self.AsCmplx128()
-			b := x.AsCmplx128()
-			if b == 0 {
-				return false
-			}
-			self.SetCmplx128(a / b)
-		| self.IsInt():
-			a := self.data.(big::Int)
-			if x.IsInt() {
-				b := x.data.(big::Int)
-				if b.BitLen() == 0 { // b == 0
-					return false
-				}
-				let mut tmp: big::Int
-				let mut r: big::Int
-				r.QuoRem(&a, &b, &tmp)
-				self.SetInt(r)
-			} else {
-				// If x is not integer, it should be float.
-				if a.Sign() == -1 {
-					self.SetF64(self.AsF64() / x.AsF64())
-				} else {
-					self.SetF64(self.AsF64() / x.AsF64())
-				}
-			}
-		|:
+		if !self.isNum() || !x.isNum() || x.AsCmplx128() == 0 {
 			return false
+		}
+		match {
+		| self.IsCmplx128() || x.IsCmplx128():
+			self.SetCmplx128(self.AsCmplx128() / x.AsCmplx128())
+		| self.IsF64() || x.IsF64():
+			self.SetF64(self.AsF64() / x.AsF64())
+		|:
+			a := self.data.(big::Int)
+			b := x.data.(big::Int)
+			let mut q: big::Int
+			let mut rem: big::Int
+			q.QuoRem(&a, &b, &rem)
+			self.SetInt(q)
 		}
 		return true
 	}
@@ -534,20 +417,17 @@ impl Const {
 	// Reports whether operation is success.
 	// Reports false if divided-by-zero.
 	fn REM(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
+		if b.BitLen() == 0 { // b == 0
 			return false
 		}
-		if xi.BitLen() == 0 { // xi == 0
-			return false
-		}
-		let mut tmp: big::Int
+		let mut q: big::Int
 		let mut r: big::Int
-		tmp.QuoRem(&i, &xi, &r)
+		q.QuoRem(&a, &b, &r)
 		self.SetInt(r)
 		return true
 	}
@@ -555,16 +435,13 @@ impl Const {
 	// Bitwise and itself value to x's value.
 	// Reports whether operation is success.
 	fn AND(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
-			return false
-		}
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
 		let mut r: big::Int
-		r.And(&i, &xi)
+		r.And(&a, &b)
 		self.SetInt(r)
 		return true
 	}
@@ -572,16 +449,13 @@ impl Const {
 	// Bitwise or itself value to x's value.
 	// Reports whether operation is success.
 	fn OR(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
-			return false
-		}
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
 		let mut r: big::Int
-		r.Or(&i, &xi)
+		r.Or(&a, &b)
 		self.SetInt(r)
 		return true
 	}
@@ -589,50 +463,41 @@ impl Const {
 	// Bitwise xor itself value to x's value.
 	// Reports whether operation is success.
 	fn XOR(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
-			return false
-		}
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
 		let mut r: big::Int
-		r.Xor(&i, &xi)
+		r.Xor(&a, &b)
 		self.SetInt(r)
 		return true
 	}
 
-	// Left shifts itself value to x's value.
+	// Left shifts itself value by x's value.
 	// Reports whether operation is success.
 	fn SHL(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
-			return false
-		}
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
 		let mut r: big::Int
-		r.Lsh(&i, uint(xi.U64()))
+		r.Lsh(&a, uint(b.U64()))
 		self.SetInt(r)
 		return true
 	}
 
-	// Right shifts itself value to x's value.
+	// Right shifts itself value by x's value.
 	// Reports whether operation is success.
 	fn SHR(mut *self, x: Const): bool {
-		i, mut ok := self.data.(big::Int)
-		if !ok {
+		if !self.IsInt() || !x.IsInt() {
 			return false
 		}
-		xi, ok := x.data.(big::Int)
-		if !ok {
-			return false
-		}
+		a := self.data.(big::Int)
+		b := x.data.(big::Int)
 		let mut r: big::Int
-		r.Rsh(&i, uint(xi.U64()))
+		r.Rsh(&a, uint(b.U64()))
 		self.SetInt(r)
 		return true
 	}
