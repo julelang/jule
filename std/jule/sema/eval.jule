@@ -1366,9 +1366,6 @@ impl eval {
 			l == nil && r.IsConst() ||
 			l.IsConst() && r.IsConst() {
 			left := l.Constant.AsI64()
-			if left < 0 {
-				return
-			}
 
 			sconst := v.Constant.ReadString()
 			mut right := i64(0)
@@ -1376,6 +1373,12 @@ impl eval {
 				right = i64(len(sconst))
 			} else {
 				right = r.Constant.AsI64()
+			}
+
+			if left < 0 || right < 0 ||
+				left >= i64(len(sconst)) || right >= i64(len(sconst)) {
+				self.pushErr(s.Token, "index out of range [@:@] with length @", left, right, len(sconst))
+				return
 			}
 
 			if left > right {
