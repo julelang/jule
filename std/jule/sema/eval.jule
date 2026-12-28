@@ -1540,8 +1540,8 @@ impl eval {
 			return
 		}
 
-		t = t.Slice().Value
-		mut prim := t.Prim()
+		mut vt := t.Slice().Value
+		mut prim := vt.Prim()
 		if prim == nil || (!prim.IsU8() && !prim.IsI32()) {
 			self.pushErr(errorToken, "type @ does not support casting to type @", v.Type.String(), t.String())
 			return
@@ -1553,37 +1553,37 @@ impl eval {
 			| prim.IsU8():
 				s := c.ReadString()
 				mut model := &SliceExpr{
-					ElemType: t,
+					ElemType: vt,
 					Elems:    make([]&Value, 0, len(s)),
 				}
 				for _, b in []byte(s) {
 					mut bc := constant::NewU64(u64(b))
 					bc.Kind = prim.Kind
 					model.Elems = append(model.Elems, &Value{
-						Type:     t,
+						Type:     vt,
 						Constant: bc,
 						Model:    bc,
 					})
 				}
 				v.Model = model
-				v.Decl = canCastImplicitly(t) // Prevent model changing.
+				v.Decl = canCastImplicitly(vt) // Prevent model changing.
 			| prim.IsI32():
 				s := c.ReadString()
 				mut model := &SliceExpr{
-					ElemType: t,
+					ElemType: vt,
 					Elems:    make([]&Value, 0, len(s)),
 				}
 				for _, r in s {
 					mut rc := constant::NewI64(i64(r))
 					rc.Kind = prim.Kind
 					model.Elems = append(model.Elems, &Value{
-						Type:     t,
+						Type:     vt,
 						Constant: rc,
 						Model:    rc,
 					})
 				}
 				v.Model = model
-				v.Decl = canCastImplicitly(t) // Prevent model changing.
+				v.Decl = canCastImplicitly(vt) // Prevent model changing.
 			}
 		}
 	}
