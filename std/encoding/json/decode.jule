@@ -339,6 +339,13 @@ impl decoder {
 	fn array[T](*self, mut &v: *T)! {
 		const t = comptime::Typeof(T)
 		mut i := 0
+		// Make new slice if slice is nil.
+		const match t.Kind() {
+		| comptime::Slice:
+			if *v == nil {
+				*v = make(T, 0)
+			}
+		}
 		for {
 			// Look ahead for ] - can only happen on first iteration.
 			self.skipSpace()?
@@ -411,7 +418,7 @@ impl decoder {
 		}
 		// Consider string and dynamic JSON value types as quoted. Directly assign string as key.
 		const quoted = keyT.Kind() == comptime::String || keyT == valueT || keyT == stringT
-		// Create new map if map is nil.
+		// Make new map if map is nil.
 		if *v == nil {
 			*v = make(Map)
 		}
