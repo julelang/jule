@@ -3670,12 +3670,6 @@ impl unaryEval {
 			|:
 				panic("sema: unimplemented constant type for unaryEval.minus, this panic call should be unreachable")
 			}
-			if self.v.Constant.IsInt() && self.v.Constant.ReadInt().BitLen() > bitLimit {
-				self.e.pushErr(self.u.Op, "computation result exceeds the limits of the compiler")
-				self.e.pushSuggestion("the integer is too large for the safety limit of the compiler, compute it at runtime instead")
-				self.v.Decl = true // Do not log error.
-				return
-			}
 			// Do not self model for constant expressions. It's a overhead,
 			// because model will be changed to constant by following algorithm.
 			return
@@ -4856,37 +4850,21 @@ impl binaryEval {
 			return
 		}
 
-		// Preflight integer operations before mutating integer. A post-operation
-		// BitLen check alone is too late for huge multiplication and left shifts.
+		// Preflight multiplication and left shifts: their results can be far larger
+		// than the limit, so reject them before computing. Other operations grow by
+		// at most one bit and are covered by the BitLen check after evaluation.
 		if self.l.Constant.IsInt() && self.r.Constant.IsInt() {
 			left := self.l.Constant.ReadInt()
 			right := self.r.Constant.ReadInt()
 			lb := left.BitLen()
-			rb := right.BitLen()
 			mut mayExceed := false
-			mut largest := lb
-			if rb > largest {
-				largest = rb
-			}
 			match self.op.ID {
-			| token::ADD
-			| token::SUB:
-				mayExceed = largest >= bitLimit
 			| token::MUL:
-				mayExceed = lb != 0 && rb != 0 && lb+rb > bitLimit
+				// The product has lb+rb-1 or lb+rb bits (or zero).
+				mayExceed = lb+right.BitLen() > bitLimit+1
 			| token::SHL:
-				if right.Sign() != 0 {
-					if right.IsI64() && right.I64() >= 0 {
-						mayExceed = right.I64() > bitLimit || (left.Sign() != 0 && lb+int(right.I64()) > bitLimit)
-					} else if right.IsU64() {
-						mayExceed = left.Sign() != 0 && (right.U64() > u64(bitLimit) || lb+int(right.U64()) > bitLimit)
-					} else {
-						mayExceed = true
-					}
-				}
-			|:
-				// Division, remainder, right shift and bitwise operations cannot
-				// increase the magnitude beyond the left operand's bit length.
+				// The shift amount is already validated to be in [0, bitLimit].
+				mayExceed = lb != 0 && lb+int(right.I64()) > bitLimit
 			}
 			if mayExceed {
 				self.e.pushErr(self.op, "computation result exceeds the limits of the compiler")
