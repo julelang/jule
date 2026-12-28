@@ -332,10 +332,9 @@ impl ReadCloser for nopCloser {
 	fn Close(mut *self)! {}
 }
 
-// Copies n bytes (or until an error) from src to dst.
-// It returns the number of bytes copied and throws the earliest
-// error encountered while copying.
-// On return, written == n if and only if no error.
+// Copies exactly n bytes from src to dst.
+// It returns the number of bytes copied (which is always n) on success.
+// Otherwise, it throws the earliest error encountered while copying.
 // If written < n, throws ErrUnexpectedEOF.
 fn CopyN(mut dst: Writer, mut src: Reader, n: i64)!: (written: i64) {
 	written = Copy(dst, LimitedReader.New(src, n))?
@@ -350,14 +349,14 @@ fn CopyN(mut dst: Writer, mut src: Reader, n: i64)!: (written: i64) {
 
 // Copies from src to dst until either EOF is reached
 // on src or an error occurs. It returns the number of bytes
-// copied, if any. Otherwise, if throws the error, if any.
+// copied on success. Otherwise, it throws the error.
 fn Copy(mut dst: Writer, mut src: Reader)!: (written: i64) {
 	return copyBuffer(dst, src, nil)?
 }
 
 // Identical to Copy except that it stages through the
-// provided buffer (if one is required) rather than allocating a
-// temporary one. If buf is nil, one is allocated; otherwise if it has
+// provided buffer rather than allocating a temporary one.
+// If buf is nil, one is allocated. Otherwise if it has
 // zero length, it panics.
 fn CopyBuffer(mut dst: Writer, mut src: Reader, mut buf: []byte)!: (written: i64) {
 	if buf != nil && len(buf) == 0 {
@@ -380,12 +379,7 @@ fn copyBuffer(mut dst: Writer, mut src: Reader, mut buf: []byte)!: (written: i64
 			throw error
 		}
 		if nr > 0 {
-			nw := dst.Write(buf[0:nr]) catch {
-				if written > 0 {
-					break
-				}
-				throw error
-			}
+			nw := dst.Write(buf[0:nr])?
 			if nw < 0 || nr < nw {
 				throw errInvalidWrite
 			}
