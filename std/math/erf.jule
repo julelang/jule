@@ -229,7 +229,7 @@ const (
 fn Erf(mut x: f64): f64 {
 	const (
 		VeryTiny = 2.848094538889218e-306 // 0x0080000000000000
-		Small    = 3.725290298461914e-09  // 2**-28
+		Small    = 1.0 / (1 << 28)        // 2**-28
 	)
 	// special cases
 	match {
@@ -246,7 +246,7 @@ fn Erf(mut x: f64): f64 {
 		sign = true
 	}
 	if x < 0.84375 { // |x| < 0.84375
-		mut temp := 0.
+		let mut temp: f64
 		if x < Small { // |x| < 2**-28
 			if x < VeryTiny {
 				temp = 0.125 * (8.0*x + efx8*x) // avoid underflow
@@ -281,13 +281,13 @@ fn Erf(mut x: f64): f64 {
 		return 1
 	}
 	s := 1 / (x * x)
-	mut R := 0.
-	mut S := 0.
+	let mut R: f64
+	let mut S: f64
 	if x < 1/0.35 { // |x| < 1 / 0.35  ~ 2.857143
 		R = ra0 + s*(ra1+s*(ra2+s*(ra3+s*(ra4+s*(ra5+s*(ra6+s*ra7))))))
 		S = 1 + s*(sa1+s*(sa2+s*(sa3+s*(sa4+s*(sa5+s*(sa6+s*(sa7+s*sa8)))))))
 	} else { // |x| >= 1 / 0.35  ~ 2.857143
-		R = ra0 + s*(rb1+s*(rb2+s*(rb3+s*(rb4+s*(rb5+s*rb6)))))
+		R = rb0 + s*(rb1+s*(rb2+s*(rb3+s*(rb4+s*(rb5+s*rb6)))))
 		S = 1 + s*(sb1+s*(sb2+s*(sb3+s*(sb4+s*(sb5+s*(sb6+s*sb7))))))
 	}
 	z := F64frombits(F64bits(x) & 0xffffffff00000000) // pseudo-single (20-bit) precision x
