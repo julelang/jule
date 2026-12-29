@@ -50,6 +50,12 @@ struct scopeCoder {
 	addrmap: map[uintptr]uintptr
 }
 
+// Identifiers of the operands of compound assignments.
+const (
+	compoundLhs = "__jule_lhs"
+	compoundRhs = "__jule_rhs"
+)
+
 impl scopeCoder {
 	fn new(mut oc: &ObjectCoder): &scopeCoder {
 		return &scopeCoder{
@@ -750,22 +756,48 @@ impl scopeCoder {
 		}
 	}
 
-	fn shl(mut &self,
-		op: &token::Token,
-		mut l: cst::Expr, mut lt: &sema::Type,
+	// Opens a C++ block for compound assignments which cannot be generated
+	// with a native C++ operator, so the left operand has to be both read and
+	// written. Evaluates each operand exactly once into compoundLhs and
+	// compoundRhs. The caller writes the assignment and closes the block.
+	//
+	// The right operand is evaluated first, as in the native C++ compound
+	// assignment operators. It also prevents the right operand from
+	// invalidating the reference taken to the left operand.
+	//
+	// See issue #305.
+	fn beginCompoundAssign(mut &self,
+		mut l: cst::Expr,
 		mut r: cst::Expr, mut rt: &sema::Type) {
+		self.oc.write("{ ")
+		self.oc.tc.kind(&self.oc.Buf, rt)
+		self.oc.write(" " + compoundRhs + " = ")
+		self.oc.ec.possibleRefExpr(r)
+		self.oc.write("; auto &" + compoundLhs + " = ")
 		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.shl(op, l, lt, r, rt)
+		self.oc.write("; ")
 	}
 
-	fn shr(mut &self,
-		op: &token::Token,
+	fn shiftAssign(mut &self,
+		loc: &token::Token,
+		opID: int,
 		mut l: cst::Expr, mut lt: &sema::Type,
 		mut r: cst::Expr, mut rt: &sema::Type) {
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.shr(op, l, lt, r, rt)
+		mut op := " << "
+		if opID == token::SHR_ASSIGN {
+			op = " >> "
+		}
+		self.beginCompoundAssign(l, r, rt)
+		if self.oc.Flags&F_DISABLE_SHIFT != 0 {
+			self.oc.write(compoundLhs + " = ((")
+			self.oc.tc.kind(&self.oc.Buf, lt)
+			self.oc.write(")(" + compoundLhs + op + compoundRhs + ")); }")
+			return
+		}
+		self.oc.ec.negShiftGuard(loc, compoundRhs, rt)
+		self.oc.write(compoundLhs + " = ")
+		self.oc.ec.shiftValue(lt, compoundLhs, op, compoundRhs)
+		self.oc.write("; }")
 	}
 
 	fn divByZeroAssign(mut &self,
@@ -773,9 +805,18 @@ impl scopeCoder {
 		opID: int,
 		mut l: cst::Expr, mut lt: &sema::Type,
 		mut r: cst::Expr, mut rt: &sema::Type) {
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.divByZeroBinary(loc, opID, l, lt, r, rt)
+		mut op := " / "
+		if opID == token::REM_ASSIGN {
+			op = " % "
+		}
+		self.beginCompoundAssign(l, r, rt)
+		// Floating-point division follows IEEE 754, no guard is necessary.
+		if !types::IsFloat(lt.Prim().Kind) && !types::IsFloat(rt.Prim().Kind) {
+			self.oc.ec.divByZeroGuard(loc, compoundRhs)
+		}
+		self.oc.write(compoundLhs + " = ((")
+		self.oc.tc.kind(&self.oc.Buf, lt)
+		self.oc.write(")(" + compoundLhs + op + compoundRhs + ")); }")
 	}
 
 	fn cmplxAssign(mut &self,
@@ -815,12 +856,20 @@ impl scopeCoder {
 			self.oc.indent()
 		}
 
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		match opID {
-		| token::ASSIGN:
+		if opID == token::ASSIGN {
+			self.assignLeft(l)
+			self.oc.write(" = ")
 			self.oc.ec.possibleRefExpr(r)
 			return
+		}
+
+		if fc != nil {
+			// The result of the fallible call is already evaluated.
+			r = "__cmplx_temp"
+		}
+		self.beginCompoundAssign(l, r, rt)
+		self.oc.write(compoundLhs + " = ")
+		match opID {
 		| token::ADD_ASSIGN:
 			if kind == types::Cmplx128 {
 				self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Cmplx128Add)
@@ -848,15 +897,7 @@ impl scopeCoder {
 		|:
 			panic("unreachable")
 		}
-		self.oc.write("(")
-		self.assignLeft(l)
-		self.oc.write(", ")
-		if fc == nil {
-			self.oc.ec.possibleRefExpr(r)
-		} else {
-			self.oc.write("__cmplx_temp")
-		}
-		self.oc.write(")")
+		self.oc.write("(" + compoundLhs + ", " + compoundRhs + "); }")
 		if fc != nil {
 			self.oc.write(";\n")
 			self.oc.doneIndent()
@@ -910,10 +951,10 @@ impl scopeCoder {
 				return
 			}
 		| token::SHL_ASSIGN:
-			self.shl(loc, l, lt, r, rt)
+			self.shiftAssign(loc, opID, l, lt, r, rt)
 			return
 		| token::SHR_ASSIGN:
-			self.shr(loc, l, lt, r, rt)
+			self.shiftAssign(loc, opID, l, lt, r, rt)
 			return
 		}
 

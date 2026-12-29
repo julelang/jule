@@ -369,6 +369,42 @@ fn funcUintptr() {
 	println(xa)
 }
 
+// See issue #305.
+fn idx(mut &c: *int): int {
+	*c++
+	return 1
+}
+fn check_div(tag: string) {
+	mut calls := 0
+	mut s := [10, 20, 30]
+	s[idx(&calls)] /= 1
+	if calls != 1 {
+		panic(tag + " evaluated lhs more than once")
+	}
+}
+fn check_mod() {
+	mut calls := 0
+	mut s := [10, 20, 30]
+	s[idx(&calls)] %= 7
+	s[idx(&calls)] <<= 1
+	s[idx(&calls)] >>= 1
+	if calls != 3 {
+		panic("compound assign evaluated lhs more than once")
+	}
+}
+fn idxz(mut &c: *int): int {
+	*c++
+	return 0
+}
+fn check_cmplx() {
+	mut calls := 0
+	mut z := [1.0 + 2.0i]
+	z[idxz(&calls)] += 1.0 + 1.0i
+	if calls != 1 {
+		panic("complex += evaluated lhs more than once")
+	}
+}
+
 // Entry point function of program.
 fn main() {
 	_ = map[int]&int{}
@@ -407,4 +443,8 @@ fn main() {
 	testCmplx()
 	testShadowingClosure()
 	testInitOrder()
+
+	check_div("div")
+	check_mod()
+	check_cmplx()
 }
