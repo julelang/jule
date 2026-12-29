@@ -74,20 +74,28 @@ struct dnsQuestion {
 // Encodes a domain like "www.example.com" to DNS wire format.
 fn encodeDomainName(mut &buf: *[]byte, mut domain: string)! {
 	handleLabel := fn(mut &buf: *[]byte, label: string)! {
+		if len(label) == 0 {
+			throw errors::New("empty label")
+		}
 		if len(label) > 63 {
 			throw errors::New("label too long")
 		}
 		*buf = append(*buf, byte(len(label)))
 		*buf = append(*buf, label...)
 	}
-	for {
-		m := strings::IndexByte(domain, '.')
-		if m < 0 {
-			handleLabel(buf, domain)?
-			break
+	// The trailing dot of a rooted name stands for the root label,
+	// which is written as the terminator below.
+	domain = strings::TrimSuffix(domain, ".")
+	if domain != "" { // empty means the root itself
+		for {
+			m := strings::IndexByte(domain, '.')
+			if m < 0 {
+				handleLabel(buf, domain)?
+				break
+			}
+			handleLabel(buf, domain[:m])?
+			domain = domain[m+1:]
 		}
-		handleLabel(buf, domain[:m])?
-		domain = domain[m+1:]
 	}
 	*buf = append(*buf, 0) // terminator
 }
