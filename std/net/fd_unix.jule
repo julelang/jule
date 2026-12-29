@@ -28,6 +28,10 @@ impl netFD {
 			return
 		}
 
+		// Select may be interrupted by signals, and whether it updates tv
+		// differs between platforms. Track the elapsed time ourselves.
+		start := time::Instant.Now()
+
 		sys::SetNonblock(fd, true)?
 		defer { sys::SetNonblock(fd, false) catch {} }
 		sys::Connect(fd, sockaddr, socksize) catch {
@@ -37,15 +41,21 @@ impl netFD {
 			if error != sys::EINPROGRESS {
 				throw error
 			}
-			mut fds := sys::FdSet{}
-			fds.Zero()
-			fds.Set(fd)
 			for {
+				mut fds := sys::FdSet{}
+				fds.Zero()
+				fds.Set(fd)
 				res := sys::Select(fd+1, nil, &fds, nil, &tv) catch {
 					if error != sys::EINTR {
 						throw error
 					}
-					use 0
+					// Interrupted by a signal: retry with the remaining time.
+					remaining := timeout - start.Since()
+					if remaining <= 0 {
+						throw ErrTimeout
+					}
+					tv, _ = timevalFromDuration(remaining)
+					continue
 				}
 				if res > 0 {
 					len2 := sys::Socklen(sizeof(int))
