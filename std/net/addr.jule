@@ -3,6 +3,7 @@
 // license that can be found in the LICENSE file.
 
 use "std/internal/byteslite"
+use "std/internal/net"
 
 // Represents a network end point address.
 trait Addr {
@@ -117,19 +118,11 @@ fn internetAddr(net: Network, mut ip: IPAddr, port: int): Addr {
 // addr can be in dotted decimal ("192.0.2.1"), IPv6 ("2001:db8::68"),
 // or IPv6 with a scoped addressing zone ("fe80::1cc0:3e8c:119f:c2e1%ens18").
 fn parseAddr(addr: string)!: IPAddr {
-	for _, r in addr {
-		match r {
-		| '.':
-			return parseIPv4(addr)?
-		| ':':
-			return parseIPv6(addr)?
-		| '%':
-			// Assume that this was trying to be an IPv6 address with
-			// a zone specifier, but the address is missing.
-			throw &parseAddrError{input: addr, msg: "missing IPv6 address"}
-		}
+	mut ipAddr := net::ParseAddr(addr)?
+	return IPAddr{
+		IP:   IP(ipAddr.IP),
+		Zone: ipAddr.Zone,
 	}
-	throw &parseAddrError{input: addr, msg: "unable to parse IP"}
 }
 
 // Represents a list of network endpoint addresses.

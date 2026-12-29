@@ -43,6 +43,7 @@
 use "std/conv"
 use "std/errors"
 use "std/fmt"
+use "std/internal/net"
 use "std/path"
 use "std/slices"
 use "std/strings"
@@ -937,56 +938,92 @@ fn strContainsCTLByte(s: string): bool {
 
 // Parses host as an authority without user
 // information. That is, as host[:port].
-fn parseHost(mut host: string)!: string {
-	if strings::HasPrefix(host, "[") {
+fn parseHost(scheme: string, mut host: string)!: string {
+	openBracketIdx := strings::LastIndex(host, "[")
+	if openBracketIdx > 0 {
+		throw errors::New("invalid IP-literal")
+	} else if openBracketIdx == 0 {
 		// Parse an IP-Literal in RFC 3986 and RFC 6874.
 		// E.g., "[fe80::1]", "[fe80::1%25en0]", "[fe80::1]:80".
-		i := strings::LastIndex(host, "]")
-		if i < 0 {
+		closeBracketIdx := strings::LastIndex(host, "]")
+		if closeBracketIdx < 0 {
 			throw errors::New("missing ']' in host")
 		}
-		colonPort := host[i+1:]
-		if !validOptionalPort(colonPort) {
-			throw errors::New("invalid port " + colonPort + " after host")
-		}
 
+		colonPort := host[closeBracketIdx+1:]
+		if !validOptionalPort(colonPort) {
+			throw errors::New(fmt::Sprintf("invalid port {} after host", colonPort))
+		}
+		unescapedColonPort := unescape(colonPort, encodingHost)?
+
+		hostname := host[openBracketIdx+1 : closeBracketIdx]
+		let mut unescapedHostname: string
 		// RFC 6874 defines that %25 (%-encoded percent) introduces
 		// the zone identifier, and the zone identifier can use basically
 		// any %-encoding it likes. That's different from the host, which
 		// can only %-encode non-ASCII bytes.
 		// We do impose some restrictions on the zone, to avoid stupidity
 		// like newlines.
-		zone := strings::Index(host[:i], "%25")
-		if zone >= 0 {
-			host1 := unescape(host[:zone], encodingHost)?
-			host2 := unescape(host[zone:i], encodingZone)?
-			host3 := unescape(host[i:], encodingHost)?
-			return host1 + host2 + host3
+		zoneIdx := strings::Index(hostname, "%25")
+		if zoneIdx >= 0 {
+			hostPart := unescape(hostname[:zoneIdx], encodingHost)?
+			zonePart := unescape(hostname[zoneIdx:], encodingZone)?
+			unescapedHostname = hostPart + zonePart
+		} else {
+			unescapedHostname = unescape(hostname, encodingHost)?
 		}
+
+		// Per RFC 3986, only a host identified by a valid
+		// IPv6 address can be enclosed by square brackets.
+		// This excludes any IPv4, but notably not IPv4-mapped addresses.
+		mut addr := net::ParseAddr(unescapedHostname) catch {
+			throw errors::New(fmt::Sprintf("invalid host: %w", error))
+		}
+		if len(addr.IP) == net::IPv4Len {
+			throw errors::New("invalid IP-literal")
+		}
+		return "[" + unescapedHostname + "]" + unescapedColonPort
 	} else {
-		i := strings::LastIndex(host, ":")
+		mut i := strings::Index(host, ":")
 		if i != -1 {
+			lastColon := strings::LastIndex(host, ":")
+			if lastColon != i {
+				// RFC 3986 does not allow colons to appear in the host subcomponent.
+				//
+				// However, a number of databases including PostgreSQL and MongoDB
+				// permit a comma-separated list of hosts (with optional ports) in the
+				// host subcomponent.
+				//
+				// Enforce strict colons only for http and https URLs.
+				if scheme == "http" || scheme == "https" {
+					//i = lastColon
+				} else {
+					i = lastColon
+				}
+			}
 			colonPort := host[i:]
 			if !validOptionalPort(colonPort) {
-				throw errors::New("invalid port " + colonPort + " after host")
+				throw errors::New(fmt::Sprintf("invalid port %q after host", colonPort))
 			}
 		}
 	}
 
-	host = unescape(host, encodingHost)?
-	return host
+	return unescape(host, encodingHost)?
 }
 
-fn parseAuthority(authority: string)!: (user: &UserInfo, host: string) {
+fn parseAuthority(scheme: string, authority: string)!: (user: &UserInfo, host: string) {
 	i := strings::LastIndex(authority, "@")
 	if i < 0 {
-		host = parseHost(authority)?
+		host = parseHost(scheme, authority)?
+	} else {
+		host = parseHost(scheme, authority[i+1:])?
+	}
+	if i < 0 {
 		return nil, host
 	}
-	host = parseHost(authority[i+1:])?
 	mut userinfo := authority[:i]
 	if !validUserinfo(userinfo) {
-		throw errors::New("invalid userinfo")
+		throw errors::New("net/url: invalid userinfo")
 	}
 	if !strings::Contains(userinfo, ":") {
 		userinfo = unescape(userinfo, encodingUserPassword)?
@@ -1063,7 +1100,7 @@ fn parse(rawURL: string, viaRequest: bool)!: &URL {
 		if i >= 0 {
 			authority, rest = authority[:i], authority[i:]
 		}
-		url.User, url.Host = parseAuthority(authority)?
+		url.User, url.Host = parseAuthority(url.Scheme, authority)?
 	} else if url.Scheme != "" && strings::HasPrefix(rest, "/") {
 		// OmitHost is set to true when rawURL has an empty host (authority).
 		url.OmitHost = true
