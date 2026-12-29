@@ -1,0 +1,119 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/fmt"
+use "std/os"
+use "std/strings"
+use "std/time"
+
+// Enable or not the record of measures
+let mut Enabled = false
+
+let mut startMark: time::Instant = time::Instant.Now()
+
+struct measure {
+	name: string
+	duration: time::Duration
+}
+
+let mut measures: []measure = nil
+
+struct activeTimer {
+	name:  string
+	start: time::Instant
+}
+
+let mut activeTimers: []activeTimer = nil
+
+// Add a duration in the named measure
+// Create entry if doesn't exist
+fn Add(name: string, duration: time::Duration) {
+	if !Enabled {
+		return
+	}
+	for i, m in measures {
+		if m.name == name {
+			measures[i].duration += duration
+			return
+		}
+	}
+	measures = append(measures, measure {
+		name: name,
+		duration: duration,
+	})
+}
+
+// Start the total wall-clock measurement.
+fn Begin() {
+	if Enabled {
+		startMark = time::Instant.Now()
+	}
+}
+
+// Start a named timer.
+fn Start(name: string) {
+	if !Enabled {
+		return
+	}
+	activeTimers = append(activeTimers, activeTimer{
+		name:  name,
+		start: time::Instant.Now(),
+	})
+}
+
+// Stop the named timer and record its duration.
+fn Stop(name: string) {
+	if !Enabled {
+		return
+	}
+	mut i := len(activeTimers)-1
+	for i >= 0 {
+		if activeTimers[i].name == name {
+			Add(name, activeTimers[i].start.Since())
+			activeTimers = append(activeTimers[:i], activeTimers[i+1:]...)
+			return
+		}
+		i--
+	}
+}
+
+// Return total duration of measures recorded
+fn Total(): time::Duration {
+	mut total:= time::Duration(0)
+	for (_, m) in measures {
+		total += m.duration
+	}
+	return total
+}
+
+// Print resume in stderr
+fn Report() {
+	if !Enabled {
+		return
+	}
+
+	mut maxName := 0
+	for (_, m) in measures {
+		if len(m.name) > maxName {
+			maxName = len(m.name)
+		}
+	}
+	if maxName < 5 {
+		maxName = 5 // "total"
+	}
+
+	fmt::Fprintf(os::Stderr(), "timings:\n")!
+	for (_, m) in measures {
+		pad := strings::Repeat(" ", maxName-len(m.name)+2)
+		fmt::Fprintf(os::Stderr(), "  {}{}{}\n", m.name, pad, m.duration.String())!
+	}
+	pad := strings::Repeat(" ", maxName-5+2)
+	fmt::Fprintf(os::Stderr(), "  total{}{}\n", pad, startMark.Since().String())!
+}
+
+// Reset all measures (usefull for tests)
+fn Reset() {
+	measures = measures[:0]
+	activeTimers = activeTimers[:0]
+}
