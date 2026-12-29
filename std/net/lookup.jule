@@ -452,50 +452,52 @@ fn lookupParallel(
 		return true
 	}
 
-	mut write1, mut write2 := false, false
 	mut read1, mut read2 := false, false
 	mut attempt := 0
 	for attempt < conf.attempts; attempt++ {
-		if !write1 && write(query, id1, qtype1) {
-			write1 = true
+		// (Re)send only the queries that are still unanswered.
+		mut sent := false
+		if !read1 && write(query, id1, qtype1) {
+			sent = true
 		}
-		if !write2 && write(query, id2, qtype2) {
-			write2 = true
+		if !read2 && write(query, id2, qtype2) {
+			sent = true
+		}
+		if !sent {
+			continue
 		}
 
-		// No query sent yet.
-		if !write1 && !write2 {
-			continue
+		// Collect responses until both queries are answered or reading fails.
+		for !read1 || !read2 {
+			// Wait only for the queries that are still unanswered.
+			mut want1, mut want2 := id1, id2
+			if read1 {
+				want1 = id2
+			}
+			if read2 {
+				want2 = id1
+			}
+			payload, id, readOk := readResponse(buf, conn, want1, want2)
+			if !readOk {
+				break
+			}
+
+			mut res, bodyOk := parseResponseBody(payload)
+			if bodyOk {
+				results = append(results, res...)
+			}
+
+			match id {
+			| id1:
+				read1 = true
+			| id2:
+				read2 = true
+			}
 		}
 
 		// All queries responded.
 		if read1 && read2 {
 			break
-		}
-
-		// Wait only for the queries that are still unanswered.
-		mut want1, mut want2 := id1, id2
-		if read1 {
-			want1 = id2
-		}
-		if read2 {
-			want2 = id1
-		}
-		payload, id, readOk := readResponse(buf, conn, want1, want2)
-		if !readOk {
-			continue
-		}
-
-		mut res, bodyOk := parseResponseBody(payload)
-		if bodyOk {
-			results = append(results, res...)
-		}
-
-		match id {
-		| id1:
-			read1 = true
-		| id2:
-			read2 = true
 		}
 	}
 
