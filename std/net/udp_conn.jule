@@ -160,9 +160,7 @@ fn udpBind(network: Network, addr: string)!: &UDPConn {
 			conn.Addr.IP = ipv4
 		}
 	}
-	family, ipv6only := favoriteAddrFamily(string(network), nil, udpAddr, "listen")
-	conn.fd = socket(false, udpAddr, family, sys::SOCK_DGRAM, ipv6only, 0)?
-	conn.v6 = ipv6only || family == sys::AF_INET6
+	conn.fd, conn.v6 = internetSocket(network, "listen", udpAddr, sys::SOCK_DGRAM, 0)?
 	return new(UDPConn, conn)
 }
 
@@ -192,8 +190,6 @@ fn udpDial(network: Network, addr: string)!: &UDPConn {
 			conn.Addr.IP = ipv4
 		}
 	}
-	family, ipv6only := favoriteAddrFamily(string(network), nil, udpAddr, "dial")
-	conn.fd = socket(true, udpAddr, family, sys::SOCK_DGRAM, ipv6only, 0)?
-	conn.v6 = ipv6only || family == sys::AF_INET6
+	conn.fd, conn.v6 = internetSocket(network, "dial", udpAddr, sys::SOCK_DGRAM, 0)?
 	return new(UDPConn, conn)
 }

@@ -96,14 +96,19 @@ fn getSocketAddr(handle: poll::NetHandle, addr: uintptr, len: sys::Socklen)! {
 	sys::Getsockname(handle, addr, len)?
 }
 
-fn socket(remote: bool, mut addr: addr, family: int, sotype: int, ipv6only: bool, timeout: time::Duration)!: (fd: &netFD) {
+fn internetSocket(network: Network, mode: string, mut addr: addr, sotype: int, timeout: time::Duration)!: (fd: &netFD, ipv6: bool) {
 	const match runtime::OS {
 	| "freebsd" | "windows" | "openbsd":
 		if mode == "dial" && addr.isWildcard() {
-			addr = addr.toLocal(net)
+			addr = addr.toLocal(string(network))
 		}
 	}
+	family, ipv6only := favoriteAddrFamily(string(network), nil, addr, mode)
+	fd = socket(mode, addr, family, sotype, ipv6only, timeout)?
+	return fd, ipv6only || family == sys::AF_INET6
+}
 
+fn socket(mode: string, mut addr: addr, family: int, sotype: int, ipv6only: bool, timeout: time::Duration)!: (fd: &netFD) {
 	let mut proto: int
 	match sotype {
 	| sys::SOCK_STREAM:
@@ -131,7 +136,7 @@ fn socket(remote: bool, mut addr: addr, family: int, sotype: int, ipv6only: bool
 		fd.Close() catch {}
 		throw error
 	}
-	if remote {
+	if mode == "dial" {
 		fd.connect(sockv, uintptr(&sockaddr), sockaddrlen, timeout) catch {
 			fd.Close() catch {}
 			throw error
