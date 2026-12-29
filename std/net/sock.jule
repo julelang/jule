@@ -5,6 +5,7 @@
 use "std/comptime"
 use "std/internal/net"
 use "std/internal/poll"
+use "std/runtime"
 use "std/sys"
 use "std/time"
 
@@ -95,17 +96,16 @@ fn getSocketAddr(handle: poll::NetHandle, addr: uintptr, len: sys::Socklen)! {
 	sys::Getsockname(handle, addr, len)?
 }
 
-fn socketipv4(remote: bool, sockaddr: uintptr, mut addr: addr, typ: int, timeout: time::Duration)!: &netFD {
-	return socket(remote, sockaddr, addr, sys::AF_INET, typ, timeout)?
-}
+fn socket(remote: bool, mut addr: addr, family: int, sotype: int, ipv6only: bool, timeout: time::Duration)!: (fd: &netFD) {
+	const match runtime::OS {
+	| "freebsd" | "windows" | "openbsd":
+		if mode == "dial" && addr.isWildcard() {
+			addr = addr.toLocal(net)
+		}
+	}
 
-fn socketipv6(remote: bool, sockaddr: uintptr, mut addr: addr, typ: int, timeout: time::Duration)!: &netFD {
-	return socket(remote, sockaddr, addr, sys::AF_INET6, typ, timeout)?
-}
-
-fn socket(remote: bool, sockaddr: uintptr, mut addr: addr, domain: int, typ: int, timeout: time::Duration)!: (fd: &netFD) {
 	let mut proto: int
-	match typ {
+	match sotype {
 	| sys::SOCK_STREAM:
 		proto = sys::IPPROTO_TCP
 	| sys::SOCK_DGRAM:
@@ -113,50 +113,26 @@ fn socket(remote: bool, sockaddr: uintptr, mut addr: addr, domain: int, typ: int
 	|:
 		panic("unreachable")
 	}
-	sock := syssocket(domain, typ, proto)?
-	match typ {
+	sock := syssocket(family, sotype, proto)?
+	match sotype {
 	| sys::SOCK_STREAM:
-		fd = newFD(sock, poll::Socket, typ)
+		fd = newFD(sock, poll::Socket, sotype)
 	| sys::SOCK_DGRAM:
-		fd = newFD(sock, poll::SocketNoConn, typ)
+		fd = newFD(sock, poll::SocketNoConn, sotype)
 	|:
 		panic("unreachable")
 	}
-	port := net::Htons(addr.port())
-	let mut sockaddrlen: sys::Socklen
-	let mut sockv: int
-	match domain {
-	| sys::AF_INET:
-		sockv = 4
-		mut &addr4 := unsafe { &(*(*sys::RawSockaddrInet4)(sockaddr)) }
-		sockaddrlen = sys::Socklen(sizeof(*addr4))
-		comptime::TypeAlias(DomainType, comptime::Typeof(addr4.Family)) // Hack for platform specific compatibility.
-		addr4.Family = DomainType(domain)
-		addr4.Port = port
-		ip := addr.ip().To4()
-		copy(addr4.Addr[:], ip)
-	| sys::AF_INET6:
+	sockaddr, sockaddrlen := addr.sockaddr(family)?
+	mut sockv := 4
+	if family == sys::AF_INET6 {
 		sockv = 6
-		mut &addr6 := unsafe { &(*(*sys::RawSockaddrInet6)(sockaddr)) }
-		sockaddrlen = sys::Socklen(sizeof(*addr6))
-		comptime::TypeAlias(DomainType, comptime::Typeof(addr6.Family)) // Hack for platform specific compatibility.
-		addr6.Family = DomainType(domain)
-		addr6.Port = port
-		ip := addr.ip().To16()
-		copy(addr6.Addr[:], ip)
-
-		// Handle zone. See issue #287.
-		zoneIdx := addr.zoneIndex()
-		if zoneIdx != -1 {
-			addr6.Scope_id = u32(zoneIdx)
-		}
 	}
-	setDefaultSockopts(sock, typ, domain) catch {
+	setDefaultSockopts(sock, family, sotype, ipv6only) catch {
 		fd.Close() catch {}
 		throw error
 	}
 	if remote {
-		fd.connect(sockv, sockaddr, sockaddrlen, timeout) catch {
+		fd.connect(sockv, uintptr(&sockaddr), sockaddrlen, timeout) catch {
 			fd.Close() catch {}
 			throw error
 		}
@@ -165,11 +141,11 @@ fn socket(remote: bool, sockaddr: uintptr, mut addr: addr, domain: int, typ: int
 			throw error
 		}
 	} else {
-		sys::Bind(sock, sockaddr, sockaddrlen) catch {
+		sys::Bind(sock, uintptr(&sockaddr), sockaddrlen) catch {
 			fd.Close() catch {}
 			throw error
 		}
-		match typ {
+		match sotype {
 		| sys::SOCK_STREAM:
 			setDefaultListenerSockopts(sock) catch {
 				fd.Close() catch {}
@@ -191,11 +167,4 @@ fn socket(remote: bool, sockaddr: uintptr, mut addr: addr, domain: int, typ: int
 		}
 	}
 	return fd
-}
-
-fn timevalFromDuration(timeout: time::Duration): (tv: sys::Timeval, ok: bool) {
-	sec := i64(timeout.Seconds())
-	usec := i64((timeout - time::Duration(i64(time::Second)*sec)).Microseconds())
-	ok = sys::NewTimeval(sec, usec, &tv)
-	return
 }

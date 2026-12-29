@@ -1,0 +1,255 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/internal/net"
+use "std/internal/poll"
+use "std/runtime"
+use "std/sync"
+use "std/sys"
+use "std/time"
+
+struct ipStackCapabilities {
+	once:                  sync::Once // guards following
+	ipv4Enabled:           bool
+	ipv6Enabled:           bool
+	ipv4MappedIPv6Enabled: bool
+}
+
+let mut ipStackCaps = ipStackCapabilities{}
+
+struct probe {
+	laddr: TCPAddr
+	value: int
+}
+
+// Probes IPv4, IPv6 and IPv4-mapped IPv6 communication
+// capabilities which are controlled by the IPV6_V6ONLY socket option
+// and kernel configuration.
+//
+// Should we try to use the IPv4 socket interface if we're only
+// dealing with IPv4 sockets? As long as the host system understands
+// IPv4-mapped IPv6, it's okay to pass IPv4-mapped IPv6 addresses to
+// the IPv6 interface. That simplifies our code and is most
+// general. Unfortunately, we need to run on kernels built without
+// IPv6 support too. So probe the kernel to figure it out.
+fn ipStackCaps_probe() {
+	let mut s: poll::NetHandle
+	s = syssocket(sys::AF_INET, sys::SOCK_STREAM, sys::IPPROTO_TCP) catch {
+		goto Probe
+	}
+	closeFunc(s) catch {}
+	ipStackCaps.ipv4Enabled = true
+Probe:
+	let mut probes = []probe([
+		// IPv6 communication capability.
+		{laddr: TCPAddr{IP: ParseIP("::1")}, value: 1},
+		// IPv4-mapped IPv6 address communication capability.
+		{laddr: TCPAddr{IP: IPv4(127, 0, 0, 1)}, value: 0},
+	])
+	match runtime::OS {
+	| "dragonfly" | "openbsd":
+		// The latest DragonFly BSD and OpenBSD kernels don't
+		// support IPV6_V6ONLY=0. They always return an error
+		// and we don't need to probe the capability.
+		probes = probes[:1]
+	}
+	for i in probes {
+		s = syssocket(sys::AF_INET6, sys::SOCK_STREAM, sys::IPPROTO_TCP) catch {
+			continue
+		}
+		defer { closeFunc(s) catch {} }
+		_value := i32(probes[i].value)
+		sys::Setsockopt(s, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, uintptr(&_value), 4) catch {
+			continue
+		}
+
+		sockaddr, sockaddrlen := probes[i].laddr.sockaddr(sys::AF_INET6) catch {
+			continue
+		}
+		sys::Bind(s, uintptr(&sockaddr), sockaddrlen) catch {
+			// If the bind was denied by a security policy (BPF, seccomp,
+			// SELinux, etc.), the kernel still supports IPv6 — the socket
+			// was created and setsockopt succeeded. Only treat errors like
+			// EADDRNOTAVAIL as lack of support. See go.dev/issue/77430.
+			if error != sys::EPERM && error != sys::EACCES {
+				continue
+			}
+		}
+		if i == 0 {
+			ipStackCaps.ipv6Enabled = true
+		} else {
+			ipStackCaps.ipv4MappedIPv6Enabled = true
+		}
+	}
+}
+
+// Reports whether the platform supports IPv4 networking functionality.
+fn supportsIPv4(): bool {
+	ipStackCaps.once.Do(ipStackCaps_probe)
+	return ipStackCaps.ipv4Enabled
+}
+
+// Reports whether the platform supports IPv6 networking functionality.
+fn supportsIPv6(): bool {
+	ipStackCaps.once.Do(ipStackCaps_probe)
+	return ipStackCaps.ipv6Enabled
+}
+
+// Reports whether the platform supports mapping an
+// IPv4 address inside an IPv6 address at transport layer
+// protocols. See RFC 4291, RFC 4038 and RFC 3493.
+fn supportsIPv4map(): bool {
+	// Some operating systems provide no support for mapping IPv4
+	// addresses to IPv6, and a runtime check is unnecessary.
+	match runtime::OS {
+	| "dragonfly" | "openbsd":
+		return false
+	}
+
+	ipStackCaps.once.Do(ipStackCaps_probe)
+	return ipStackCaps.ipv4MappedIPv6Enabled
+}
+
+fn loopbackIP(net: string): IP {
+	if net != "" && net[len(net)-1] == '6' {
+		return IPv6Loopback
+	}
+	return IP([127, 0, 0, 1])
+}
+
+// Returns the appropriate address family for the
+// given network, laddr, raddr and mode.
+//
+// If mode indicates "listen" and laddr is a wildcard, we assume that
+// the user wants to make a passive-open connection with a wildcard
+// address family, both AF_INET and AF_INET6, and a wildcard address
+// like the following:
+//
+//   - A listen for a wildcard communication domain, "tcp" or
+//     "udp", with a wildcard address: If the platform supports
+//     both IPv6 and IPv4-mapped IPv6 communication capabilities,
+//     or does not support IPv4, we use a dual stack, AF_INET6 and
+//     IPV6_V6ONLY=0, wildcard address listen. The dual stack
+//     wildcard address listen may fall back to an IPv6-only,
+//     AF_INET6 and IPV6_V6ONLY=1, wildcard address listen.
+//     Otherwise we prefer an IPv4-only, AF_INET, wildcard address
+//     listen.
+//
+//   - A listen for a wildcard communication domain, "tcp" or
+//     "udp", with an IPv4 wildcard address: same as above.
+//
+//   - A listen for a wildcard communication domain, "tcp" or
+//     "udp", with an IPv6 wildcard address: same as above.
+//
+//   - A listen for an IPv4 communication domain, "tcp4" or "udp4",
+//     with an IPv4 wildcard address: We use an IPv4-only, AF_INET,
+//     wildcard address listen.
+//
+//   - A listen for an IPv6 communication domain, "tcp6" or "udp6",
+//     with an IPv6 wildcard address: We use an IPv6-only, AF_INET6
+//     and IPV6_V6ONLY=1, wildcard address listen.
+//
+// Otherwise guess: If the addresses are IPv4 then returns AF_INET,
+// or else returns AF_INET6. It also returns a boolean value what
+// designates IPV6_V6ONLY option.
+//
+// Note that the latest DragonFly BSD and OpenBSD kernels allow
+// neither "net.inet6.ip6.v6only=1" change nor IPPROTO_IPV6 level
+// IPV6_V6ONLY socket option setting.
+fn favoriteAddrFamily(network: string, laddr: addr, raddr: addr, mode: string): (family: int, ipv6only: bool) {
+	match network[len(network)-1] {
+	| '4':
+		return sys::AF_INET, false
+	| '6':
+		return sys::AF_INET6, true
+	}
+
+	if mode == "listen" && (laddr == nil || laddr.isWildcard()) {
+		if supportsIPv4map() || !supportsIPv4() {
+			return sys::AF_INET6, false
+		}
+		if laddr == nil {
+			return sys::AF_INET, false
+		}
+		return laddr.family(), false
+	}
+
+	if (laddr == nil || laddr.family() == sys::AF_INET) &&
+		(raddr == nil || raddr.family() == sys::AF_INET) {
+		return sys::AF_INET, false
+	}
+	return sys::AF_INET6, false
+}
+
+fn timevalFromDuration(timeout: time::Duration): (tv: sys::Timeval, ok: bool) {
+	sec := i64(timeout.Seconds())
+	usec := i64((timeout - time::Duration(i64(time::Second)*sec)).Microseconds())
+	ok = sys::NewTimeval(sec, usec, &tv)
+	return
+}
+
+fn ipToSockaddrInet4(ip: IP, port: int)!: (sockaddr: sys::RawSockaddrAny, sockaddrlen: sys::Socklen) {
+	mut mutip := unsafe { *&ip } // Will not mutate the content.
+	if len(mutip) == 0 {
+		mutip = IPv4Zero
+	}
+	ip4 := mutip.To4()
+	if ip4 == nil {
+		throw &AddrError{Err: "non-IPv4 address", Addr: mutip.String()}
+	}
+
+	mut &sa := unsafe { &(*(*sys::RawSockaddrInet4)(&sockaddr)) }
+	sockaddrlen = sys::Socklen(sizeof(*sa))
+	sa.Family = sys::AF_INET
+	sa.Port = net::Htons(port)
+	copy(sa.Addr[:], ip4)
+	return
+}
+
+fn ipToSockaddrInet6(ip: IP, port: int, zone: string)!: (sockaddr: sys::RawSockaddrAny, sockaddrlen: sys::Socklen) {
+	mut mutip := unsafe { *&ip } // Will not mutate the content.
+	// In general, an IP wildcard address, which is either
+	// "0.0.0.0" or "::", means the entire IP addressing
+	// space. For some historical reason, it is used to
+	// specify "any available address" on some operations
+	// of IP node.
+	//
+	// When the IP node supports IPv4-mapped IPv6 address,
+	// we allow a listener to listen to the wildcard
+	// address of both IP addressing spaces by specifying
+	// IPv6 wildcard address.
+	if len(mutip) == 0 || mutip.Equal(IPv4Zero) {
+		mutip = IPv6Zero
+	}
+	// We accept any IPv6 address including IPv4-mapped
+	// IPv6 address.
+	ip6 := mutip.To16()
+	if ip6 == nil {
+		throw &AddrError{Err: "non-IPv6 address", Addr: mutip.String()}
+	}
+
+	mut &sa := unsafe { &(*(*sys::RawSockaddrInet6)(&sockaddr)) }
+	sockaddrlen = sys::Socklen(sizeof(*sa))
+	sa.Family = sys::AF_INET6
+	sa.Port = net::Htons(port)
+	copy(sa.Addr[:], ip6)
+
+	// Handle zone. See issue #287.
+	zoneIdx := zoneIndex(zone)
+	if zoneIdx != -1 {
+		sa.Scope_id = u32(zoneIdx)
+	}
+
+	return
+}
+
+fn ipToSockaddr(family: int, ip: IP, port: int, zone: string)!: (sys::RawSockaddrAny, sys::Socklen) {
+	match family {
+	| sys::AF_INET:
+		return ipToSockaddrInet4(ip, port)?
+	| sys::AF_INET6:
+		return ipToSockaddrInet6(ip, port, zone)?
+	}
+	throw &AddrError{Err: "invalid address family", Addr: ip.String()}
+}

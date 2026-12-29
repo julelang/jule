@@ -55,3 +55,23 @@ fn setDefaultListenerSockopts(h: poll::NetHandle)! {
 	reuseaddr := i32(1)
 	sys::Setsockopt(h, sys::SOL_SOCKET, sys::SO_REUSEADDR, uintptr(&reuseaddr), 4)?
 }
+
+fn setDefaultSockopts(handle: poll::NetHandle, family: int, sotype: int, ipv6only: bool)! {
+	sys::CloseOnExec(handle)
+	sys::SetNonblock(handle, false)?
+
+	if family == sys::AF_INET6 && sotype != sys::SOCK_RAW {
+		// Allow both IP versions even if the OS default
+		// is otherwise. Note that some operating systems
+		// never admit this option.
+		// See issue #289.
+		_value := i32(boolint(ipv6only))
+		sys::Setsockopt(handle, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, uintptr(&_value), 4) catch {}
+	}
+
+	if (sotype == sys::SOCK_DGRAM || sotype == sys::SOCK_RAW) && family != sys::AF_UNIX {
+		// Allow broadcast.
+		_true := i32(1)
+		sys::Setsockopt(handle, sys::SOL_SOCKET, sys::SO_BROADCAST, uintptr(&_true), 4)?
+	}
+}

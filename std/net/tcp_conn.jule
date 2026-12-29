@@ -127,16 +127,10 @@ impl TCPConn {
 
 fn tcpDial(network: Network, addr: string, mut timeout: time::Duration)!: &TCPConn {
 	mut tcpAddr := TCPAddr.Resolve(network, addr)?
-	mut fd := (&netFD)(nil)
-	mut v6 := false
 	if tcpAddr.IP.Empty() {
 		match network {
-		| TCP | TCP4:
-			mut sockaddr := sys::RawSockaddrInet4{}
-			fd = socketipv4(true, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, timeout)?
-		| TCP6:
-			mut sockaddr := sys::RawSockaddrInet6{}
-			fd = socketipv6(true, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, timeout)?
+		| TCP | TCP4 | TCP6:
+			break
 		|:
 			throw &AddrError{Err: "invalid network: " + string(network)}
 		}
@@ -146,18 +140,16 @@ fn tcpDial(network: Network, addr: string, mut timeout: time::Duration)!: &TCPCo
 			if network == Network.TCP4 {
 				throw &AddrError{Err: "expected IPv4 address but found IPv6", Addr: addr}
 			}
-			v6 = true
-			mut sockaddr := sys::RawSockaddrInet6{}
-			fd = socketipv6(true, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, timeout)?
 		} else {
 			if network == Network.TCP6 {
 				throw &AddrError{Err: "expected IPv6 address but found IPv4", Addr: addr}
 			}
 			tcpAddr.IP = ipv4
-			mut sockaddr := sys::RawSockaddrInet4{}
-			fd = socketipv4(true, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, timeout)?
 		}
 	}
+	family, ipv6only := favoriteAddrFamily(string(network), nil, tcpAddr, "dial")
+	mut fd := socket(true, tcpAddr, family, sys::SOCK_STREAM, ipv6only, timeout)?
+	v6 := ipv6only || family == sys::AF_INET6
 	return newTCPConn(&TCPConn{
 		Addr: tcpAddr,
 		fd:   fd,

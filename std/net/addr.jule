@@ -5,6 +5,7 @@
 use "std/internal/byteslite"
 use "std/internal/conv"
 use "std/internal/net"
+use "std/sys"
 
 // Represents a network end point address.
 trait Addr {
@@ -18,7 +19,19 @@ trait Addr {
 trait addr {
 	fn ip(mut *self): IP
 	fn port(*self): int
-	fn zoneIndex(*self): int
+
+	// Returns the address converted into a syscall sockaddr.
+	// It throws io::EOF when the address is nil.
+	fn sockaddr(*self, family: int)!: (sys::RawSockaddrAny, sys::Socklen)
+
+	// Reports whether the address is a wildcard address.
+	fn isWildcard(*self): bool
+
+	// Returns the platform-dependent address family identifier.
+	fn family(*self): int
+
+	// Maps the zero address to a local system address (127.0.0.1 or ::1).
+	fn toLocal(*self, net: string): addr
 }
 
 // Combines host and port into a network address of the

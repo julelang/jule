@@ -136,19 +136,14 @@ impl UDPConn {
 }
 
 fn udpBind(network: Network, addr: string)!: &UDPConn {
-	mut connAddr := UDPAddr.Resolve(network, addr)?
+	mut udpAddr := UDPAddr.Resolve(network, addr)?
 	mut conn := UDPConn{
-		Addr: connAddr,
+		Addr: udpAddr,
 	}
 	if conn.Addr.IP.Empty() {
 		match network {
-		| UDP | UDP4:
-			conn.sockaddr4 = sys::RawSockaddrInet4{}
-			conn.fd = socketipv4(false, uintptr(&conn.sockaddr4), connAddr, sys::SOCK_DGRAM, 0)?
-		| UDP6:
-			conn.v6 = true
-			conn.sockaddr6 = sys::RawSockaddrInet6{}
-			conn.fd = socketipv6(false, uintptr(&conn.sockaddr6), connAddr, sys::SOCK_DGRAM, 0)?
+		| UDP | UDP4 | UDP6:
+			break
 		|:
 			throw &AddrError{Err: "invalid network: " + string(network)}
 		}
@@ -158,35 +153,29 @@ fn udpBind(network: Network, addr: string)!: &UDPConn {
 			if network == Network.UDP4 {
 				throw &AddrError{Err: "expected IPv4 address but found IPv6", Addr: addr}
 			}
-			conn.v6 = true
-			conn.sockaddr6 = sys::RawSockaddrInet6{}
-			conn.fd = socketipv6(false, uintptr(&conn.sockaddr6), connAddr, sys::SOCK_DGRAM, 0)?
 		} else {
 			if network == Network.UDP6 {
 				throw &AddrError{Err: "expected IPv6 address but found IPv4", Addr: addr}
 			}
 			conn.Addr.IP = ipv4
-			conn.sockaddr4 = sys::RawSockaddrInet4{}
-			conn.fd = socketipv4(false, uintptr(&conn.sockaddr4), connAddr, sys::SOCK_DGRAM, 0)?
 		}
 	}
+	family, ipv6only := favoriteAddrFamily(string(network), nil, udpAddr, "listen")
+	conn.fd = socket(false, udpAddr, family, sys::SOCK_DGRAM, ipv6only, 0)?
+	conn.v6 = ipv6only || family == sys::AF_INET6
 	return new(UDPConn, conn)
 }
 
 fn udpDial(network: Network, addr: string)!: &UDPConn {
-	mut connAddr := UDPAddr.Resolve(network, addr)?
+	mut udpAddr := UDPAddr.Resolve(network, addr)?
 	mut conn := UDPConn{
-		Addr:    connAddr,
+		Addr:    udpAddr,
 		connect: true,
 	}
 	if conn.Addr.IP.Empty() {
 		match network {
-		| UDP | UDP4:
-			conn.sockaddr4 = sys::RawSockaddrInet4{}
-			conn.fd = socketipv4(true, uintptr(&conn.sockaddr4), connAddr, sys::SOCK_DGRAM, 0)?
-		| UDP6:
-			conn.sockaddr6 = sys::RawSockaddrInet6{}
-			conn.fd = socketipv6(true, uintptr(&conn.sockaddr6), connAddr, sys::SOCK_DGRAM, 0)?
+		| UDP | UDP4 | UDP6:
+			break
 		|:
 			throw &AddrError{Err: "invalid network: " + string(network)}
 		}
@@ -196,17 +185,15 @@ fn udpDial(network: Network, addr: string)!: &UDPConn {
 			if network == Network.UDP4 {
 				throw &AddrError{Err: "expected IPv4 address but found IPv6", Addr: addr}
 			}
-			conn.v6 = true
-			conn.sockaddr6 = sys::RawSockaddrInet6{}
-			conn.fd = socketipv6(true, uintptr(&conn.sockaddr6), connAddr, sys::SOCK_DGRAM, 0)?
 		} else {
 			if network == Network.UDP6 {
 				throw &AddrError{Err: "expected IPv6 address but found IPv4", Addr: addr}
 			}
 			conn.Addr.IP = ipv4
-			conn.sockaddr4 = sys::RawSockaddrInet4{}
-			conn.fd = socketipv4(true, uintptr(&conn.sockaddr4), connAddr, sys::SOCK_DGRAM, 0)?
 		}
 	}
+	family, ipv6only := favoriteAddrFamily(string(network), nil, udpAddr, "dial")
+	conn.fd = socket(true, udpAddr, family, sys::SOCK_DGRAM, ipv6only, 0)?
+	conn.v6 = ipv6only || family == sys::AF_INET6
 	return new(UDPConn, conn)
 }

@@ -39,11 +39,20 @@ fn maxListenerBacklog(): int {
 	return sys::SOMAXCONN
 }
 
-fn setDefaultSockopts(handle: poll::NetHandle, sotype: int, family: int)! {
+fn setDefaultSockopts(handle: poll::NetHandle, family: int, sotype: int, ipv6only: bool)! {
 	// On Windows, overlapped mode is non-blocking.
 	// Created sockets use WSA_FLAG_NO_HANDLE_INHERIT,
 	// which is equals to CloseOnExec on UNIX.
 	openSocketBlockingMode(handle)?
+
+	if family == sys::AF_INET6 && sotype != sys::SOCK_RAW {
+		// Allow both IP versions even if the OS default
+		// is otherwise. Note that some operating systems
+		// never admit this option.
+		// See issue #289.
+		_value := i32(boolint(ipv6only))
+		sys::Setsockopt(handle, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, uintptr(&_value), 4) catch {}
+	}
 
 	if (sotype == sys::SOCK_DGRAM || sotype == sys::SOCK_RAW) && family != sys::AF_UNIX && family != sys::AF_INET6 {
 		// Allow broadcast.

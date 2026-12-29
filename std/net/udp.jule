@@ -3,6 +3,8 @@
 // license that can be found in the LICENSE file.
 
 use "std/internal/conv"
+use "std/io"
+use "std/sys"
 
 // Represents the address of a UDP end point.
 struct UDPAddr {
@@ -31,8 +33,32 @@ impl addr for UDPAddr {
 	fn ip(mut *self): IP { return self.IP }
 	fn port(*self): int { return self.Port }
 
-	fn zoneIndex(*self): int {
-		return zoneIndex(self.Zone)
+	fn sockaddr(*self, family: int)!: (sys::RawSockaddrAny, sys::Socklen) {
+		if self == nil {
+			throw io::EOF
+		}
+		return ipToSockaddr(family, self.IP, self.Port, self.Zone)?
+	}
+
+	fn isWildcard(*self): bool {
+		if self == nil || self.IP == nil {
+			return true
+		}
+		return self.IP.IsUnspecified()
+	}
+
+	fn family(*self): int {
+		if self == nil || len(self.IP) <= IPv4Len {
+			return sys::AF_INET
+		}
+		if unsafe { (*&self.IP).To4() } != nil {
+			return sys::AF_INET
+		}
+		return sys::AF_INET6
+	}
+
+	fn toLocal(*self, net: string): addr {
+		return &UDPAddr{IP: loopbackIP(net), Port: self.Port, Zone: self.Zone}
 	}
 }
 

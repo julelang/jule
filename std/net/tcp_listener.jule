@@ -69,18 +69,10 @@ impl TCPListener {
 
 fn tcpBind(network: Network, addr: string)!: &TCPListener {
 	mut tcpAddr := TCPAddr.Resolve(network, addr)?
-	mut fd := (&netFD)(nil)
-	let mut ipv: int
 	if tcpAddr.IP.Empty() {
 		match network {
-		| TCP | TCP4:
-			ipv = 4
-			mut sockaddr := sys::RawSockaddrInet4{}
-			fd = socketipv4(false, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, 0)?
-		| TCP6:
-			ipv = 6
-			mut sockaddr := sys::RawSockaddrInet6{}
-			fd = socketipv6(false, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, 0)?
+		| TCP | TCP4 | TCP6:
+			break
 		|:
 			throw &AddrError{Err: "invalid network: " + string(network)}
 		}
@@ -90,18 +82,18 @@ fn tcpBind(network: Network, addr: string)!: &TCPListener {
 			if network == Network.TCP4 {
 				throw &AddrError{Err: "expected IPv4 address but found IPv6", Addr: addr}
 			}
-			ipv = 6
-			mut sockaddr := sys::RawSockaddrInet6{}
-			fd = socketipv6(false, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, 0)?
 		} else {
 			if network == Network.TCP6 {
 				throw &AddrError{Err: "expected IPv6 address but found IPv4", Addr: addr}
 			}
-			ipv = 4
 			tcpAddr.IP = ipv4
-			mut sockaddr := sys::RawSockaddrInet4{}
-			fd = socketipv4(false, uintptr(&sockaddr), tcpAddr, sys::SOCK_STREAM, 0)?
 		}
+	}
+	family, ipv6only := favoriteAddrFamily(string(network), nil, tcpAddr, "listen")
+	mut fd := socket(false, tcpAddr, family, sys::SOCK_STREAM, ipv6only, 0)?
+	mut ipv := 4
+	if ipv6only || family == sys::AF_INET6 {
+		ipv = 6
 	}
 	return &TCPListener{
 		ipv:  ipv,
