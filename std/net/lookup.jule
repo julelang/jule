@@ -392,6 +392,45 @@ fn lookupIPFiles(name: string): (addrs: []IPAddr, canonical: string) {
 	return addrs, canonical
 }
 
+// Maximum number of unexpected packets skipped while waiting for a response.
+// Bounds the wait, because each read restarts the read timeout.
+const maxIgnoredResponses = 16
+
+// Reads the next response whose transaction ID is id1 or id2.
+// Packets with any other ID, and packets that are not responses, are ignored:
+// they may be stale, duplicated or spoofed.
+fn readResponse(
+	mut &buf: *[]byte,
+	mut conn: Conn,
+	id1: u16,
+	id2: u16): (payload: []byte, id: u16, ok: bool) {
+	mut ignored := 0
+	for ignored <= maxIgnoredResponses; ignored++ {
+		let mut n: int
+		if conf.useTCP {
+			n = io::ReadFull(conn, (*buf)[:bigEndianU16Size]) catch { use 0 }
+			if n > 0 {
+				ln := binary::BigEndian.DecodeU16((*buf)[:bigEndianU16Size])
+				*buf = slices::Grow(*buf, int(ln))
+				*buf = (*buf)[:ln]
+				n = io::ReadFull(conn, *buf) catch { use 0 }
+			}
+		} else {
+			n = conn.Read((*buf)[:maxDNSPacketSize]) catch { use 0 }
+		}
+		if n <= 0 {
+			break
+		}
+
+		payload = (*buf)[:n]
+		id, ok = parseResponseHead(payload)
+		if ok && (id == id1 || id == id2) {
+			return
+		}
+	}
+	return nil, 0, false
+}
+
 fn lookupParallel(
 	mut &query: *[]byte,
 	mut &buf: *[]byte,
@@ -413,73 +452,58 @@ fn lookupParallel(
 		return true
 	}
 
-	read := fn(mut &buf: *[]byte, mut &results: *[]IPAddr): (id: u16, ok: bool) {
-		let mut n: int
-		if conf.useTCP {
-			n = io::ReadFull(conn, (*buf)[:bigEndianU16Size]) catch { use 0 }
-			if n > 0 {
-				ln := binary::BigEndian.DecodeU16((*buf)[:bigEndianU16Size])
-				*buf = slices::Grow(*buf, int(ln))
-				*buf = (*buf)[:ln]
-				n = io::ReadFull(conn, *buf) catch { use 0 }
-			}
-		} else {
-			n = conn.Read((*buf)[:maxDNSPacketSize]) catch { use 0 }
-		}
-		if n <= 0 {
-			return 0, false
-		}
-
-		payload := (*buf)[:n]
-		id, ok = parseResponseHead(payload)
-		if ok {
-			mut res, (ok) := parseResponseBody(payload)
-			if ok {
-				if len(*results) == 0 {
-					*results = res
-				} else {
-					*results = append(*results, res...)
-				}
-			}
-		}
-		return
-	}
-
-	mut write1, mut write2 := false, false
 	mut read1, mut read2 := false, false
 	mut attempt := 0
 	for attempt < conf.attempts; attempt++ {
-		if !write1 && write(query, id1, qtype1) {
-			write1 = true
+		// (Re)send only the queries that are still unanswered.
+		mut sent := false
+		if !read1 && write(query, id1, qtype1) {
+			sent = true
 		}
-		if !write2 && write(query, id2, qtype2) {
-			write2 = true
+		if !read2 && write(query, id2, qtype2) {
+			sent = true
+		}
+		if !sent {
+			continue
 		}
 
-		// No query sent yet.
-		if !write1 && !write2 {
-			continue
+		// Collect responses until both queries are answered or reading fails.
+		for !read1 || !read2 {
+			// Wait only for the queries that are still unanswered.
+			mut want1, mut want2 := id1, id2
+			if read1 {
+				want1 = id2
+			}
+			if read2 {
+				want2 = id1
+			}
+			payload, id, readOk := readResponse(buf, conn, want1, want2)
+			if !readOk {
+				break
+			}
+
+			mut res, bodyOk := parseResponseBody(payload)
+			if bodyOk {
+				results = append(results, res...)
+			}
+
+			match id {
+			| id1:
+				read1 = true
+			| id2:
+				read2 = true
+			}
 		}
 
 		// All queries responded.
 		if read1 && read2 {
 			break
 		}
-
-		id, readOk := read(buf, &results)
-		if !readOk {
-			continue
-		}
-
-		match id {
-		| id1:
-			read1 = true
-		| id2:
-			read2 = true
-		}
 	}
 
-	ok = read1 || read2
+	// A response without any address is not a success, the caller must be
+	// able to try the next search suffix or server.
+	ok = len(results) > 0
 	return
 }
 
@@ -499,29 +523,14 @@ fn lookupSingle(
 	for attempt < conf.attempts; attempt++ {
 		conn.Write(*query) catch { continue }
 
-		let mut n: int
-		if conf.useTCP {
-			n = io::ReadFull(conn, (*buf)[:bigEndianU16Size]) catch { use 0 }
-			if n > 0 {
-				ln := binary::BigEndian.DecodeU16((*buf)[:bigEndianU16Size])
-				*buf = slices::Grow(*buf, int(ln))
-				*buf = (*buf)[:ln]
-				n = io::ReadFull(conn, *buf) catch { use 0 }
-			}
-		} else {
-			n = conn.Read((*buf)[:maxDNSPacketSize]) catch { use 0 }
-		}
-		if n <= 0 {
+		payload, _, readOk := readResponse(buf, conn, id, id)
+		if !readOk {
 			continue
 		}
 
-		payload := (*buf)[:n]
-		_, ok = parseResponseHead(payload)
+		results, ok = parseResponseBody(payload)
 		if ok {
-			results, ok = parseResponseBody(payload)
-			if ok {
-				return
-			}
+			return
 		}
 	}
 	return nil, false

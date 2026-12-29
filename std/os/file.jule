@@ -101,6 +101,8 @@ fn Create(path: string)!: &File {
 // Then reads bytes and returns buffer.
 fn ReadFile(path: string)!: []byte {
 	mut f := Open(path)?
+	defer { f.Close() catch {} }
+
 	info := Stat(path)?
 
 	let mut size: int
@@ -124,7 +126,6 @@ fn ReadFile(path: string)!: []byte {
 	for {
 		n := f.Read(data[len(data):cap(data)]) catch {
 			if error == io::EOF {
-				f.Close()?
 				return data
 			}
 			throw error
@@ -145,15 +146,22 @@ fn ReadFile(path: string)!: []byte {
 // Calls internally `File.Open`, `File.Write`, `File.Close` and forwards any error.
 fn WriteFile(path: string, data: []byte, perm: FileMode)! {
 	mut f := OpenFile(path, O_WRONLY|O_CREATE|O_TRUNC, perm)?
-	f.Write(data)?
+	n := f.Write(data) catch {
+		f.Close() catch {}
+		throw error
+	}
+	if n < len(data) {
+		f.Close() catch {}
+		throw io::ErrShortWrite
+	}
 	f.Close()?
 }
 
 impl File {
 	// Returns raw file-descriptor.
 	// Intended for low-level use. Just borrow, do not close or something else.
-	fn RawFD(*self): u64 {
-		return self.fd.File
+	fn RawFD(*self): uintptr {
+		return uintptr(self.fd.File)
 	}
 
 	// Writes bytes to handle and returns written byte count.

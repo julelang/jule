@@ -29,6 +29,14 @@ const (
 
 let assignArgName = "__jule_assign_arg"
 
+// Reports whether the assignment target is a map element (m[k]).
+// Such a target has no memory until it is assigned: a pointer to it cannot
+// be passed to a function, it must be assigned with [scopeCoder.assignLeft].
+fn isMapElem(mut m: cst::Expr): bool {
+	mut iem, ok := m.(&sema::IndexingExpr)
+	return ok && iem.Expr.Type.Map() != nil
+}
+
 // Channel and case hash for select.
 struct chanCase {
 	Case:  &sema::Case
@@ -49,6 +57,12 @@ struct scopeCoder {
 	// As a result, the risk of collision is eliminated.
 	addrmap: map[uintptr]uintptr
 }
+
+// Identifiers of the operands of compound assignments.
+const (
+	compoundLhs = "__jule_lhs"
+	compoundRhs = "__jule_rhs"
+)
 
 impl scopeCoder {
 	fn new(mut oc: &ObjectCoder): &scopeCoder {
@@ -750,22 +764,48 @@ impl scopeCoder {
 		}
 	}
 
-	fn shl(mut &self,
-		op: &token::Token,
-		mut l: cst::Expr, mut lt: &sema::Type,
+	// Opens a C++ block for compound assignments which cannot be generated
+	// with a native C++ operator, so the left operand has to be both read and
+	// written. Evaluates each operand exactly once into compoundLhs and
+	// compoundRhs. The caller writes the assignment and closes the block.
+	//
+	// The right operand is evaluated first, as in the native C++ compound
+	// assignment operators. It also prevents the right operand from
+	// invalidating the reference taken to the left operand.
+	//
+	// See issue #305.
+	fn beginCompoundAssign(mut &self,
+		mut l: cst::Expr,
 		mut r: cst::Expr, mut rt: &sema::Type) {
+		self.oc.write("{ ")
+		self.oc.tc.kind(&self.oc.Buf, rt)
+		self.oc.write(" " + compoundRhs + " = ")
+		self.oc.ec.possibleRefExpr(r)
+		self.oc.write("; auto &" + compoundLhs + " = ")
 		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.shl(op, l, lt, r, rt)
+		self.oc.write("; ")
 	}
 
-	fn shr(mut &self,
-		op: &token::Token,
+	fn shiftAssign(mut &self,
+		loc: &token::Token,
+		opID: int,
 		mut l: cst::Expr, mut lt: &sema::Type,
 		mut r: cst::Expr, mut rt: &sema::Type) {
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.shr(op, l, lt, r, rt)
+		mut op := " << "
+		if opID == token::SHR_ASSIGN {
+			op = " >> "
+		}
+		self.beginCompoundAssign(l, r, rt)
+		if self.oc.Flags&F_DISABLE_SHIFT != 0 {
+			self.oc.write(compoundLhs + " = ((")
+			self.oc.tc.kind(&self.oc.Buf, lt)
+			self.oc.write(")(" + compoundLhs + op + compoundRhs + ")); }")
+			return
+		}
+		self.oc.ec.negShiftGuard(loc, compoundRhs, rt)
+		self.oc.write(compoundLhs + " = ")
+		self.oc.ec.shiftValue(lt, compoundLhs, op, compoundRhs)
+		self.oc.write("; }")
 	}
 
 	fn divByZeroAssign(mut &self,
@@ -773,9 +813,18 @@ impl scopeCoder {
 		opID: int,
 		mut l: cst::Expr, mut lt: &sema::Type,
 		mut r: cst::Expr, mut rt: &sema::Type) {
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		self.oc.ec.divByZeroBinary(loc, opID, l, lt, r, rt)
+		mut op := " / "
+		if opID == token::REM_ASSIGN {
+			op = " % "
+		}
+		self.beginCompoundAssign(l, r, rt)
+		// Floating-point division follows IEEE 754, no guard is necessary.
+		if !types::IsFloat(lt.Prim().Kind) && !types::IsFloat(rt.Prim().Kind) {
+			self.oc.ec.divByZeroGuard(loc, compoundRhs)
+		}
+		self.oc.write(compoundLhs + " = ((")
+		self.oc.tc.kind(&self.oc.Buf, lt)
+		self.oc.write(")(" + compoundLhs + op + compoundRhs + ")); }")
 	}
 
 	fn cmplxAssign(mut &self,
@@ -815,12 +864,20 @@ impl scopeCoder {
 			self.oc.indent()
 		}
 
-		self.assignLeft(l)
-		self.oc.write(" = ")
-		match opID {
-		| token::ASSIGN:
+		if opID == token::ASSIGN {
+			self.assignLeft(l)
+			self.oc.write(" = ")
 			self.oc.ec.possibleRefExpr(r)
 			return
+		}
+
+		if fc != nil {
+			// The result of the fallible call is already evaluated.
+			r = "__cmplx_temp"
+		}
+		self.beginCompoundAssign(l, r, rt)
+		self.oc.write(compoundLhs + " = ")
+		match opID {
 		| token::ADD_ASSIGN:
 			if kind == types::Cmplx128 {
 				self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Cmplx128Add)
@@ -848,15 +905,7 @@ impl scopeCoder {
 		|:
 			panic("unreachable")
 		}
-		self.oc.write("(")
-		self.assignLeft(l)
-		self.oc.write(", ")
-		if fc == nil {
-			self.oc.ec.possibleRefExpr(r)
-		} else {
-			self.oc.write("__cmplx_temp")
-		}
-		self.oc.write(")")
+		self.oc.write("(" + compoundLhs + ", " + compoundRhs + "); }")
 		if fc != nil {
 			self.oc.write(";\n")
 			self.oc.doneIndent()
@@ -910,10 +959,10 @@ impl scopeCoder {
 				return
 			}
 		| token::SHL_ASSIGN:
-			self.shl(loc, l, lt, r, rt)
+			self.shiftAssign(loc, opID, l, lt, r, rt)
 			return
 		| token::SHR_ASSIGN:
-			self.shr(loc, l, lt, r, rt)
+			self.shiftAssign(loc, opID, l, lt, r, rt)
 			return
 		}
 
@@ -969,9 +1018,9 @@ impl scopeCoder {
 		self.oc.write(";")
 	}
 
-	fn mapLookupAssign(mut &self, mut a: &sema::MultiAssign) {
-		// map lookup right expression always should be indexing
-		mut iem := a.Right.(&sema::IndexingExpr)
+	// Handles map lookup assignments like; v, ok = m[k]
+	// The |value| and |ok| are nil if ignored.
+	fn mapLookupAssign(mut &self, mut iem: &sema::IndexingExpr, mut value: cst::Expr, mut ok: cst::Expr) {
 		mut _map := iem.Expr.Type.Map()
 
 		mut ins := obj::FindStructGenericInstance(meta::Program.Runtime.Map, _map.Key, _map.Value)
@@ -980,20 +1029,20 @@ impl scopeCoder {
 
 		self.oc.ic.funcIns(&self.oc.Buf, f)
 		self.oc.write("(")
-		self.assignLeft(iem.Expr.Model)
+		self.oc.ec.possibleRefExpr(iem.Expr.Model)
 		self.oc.write(".alloc, ")
 		self.oc.ec.possibleRefExpr(iem.Index.Model)
 		self.oc.write(", ")
-		if a.Left[0] != nil {
+		if value != nil {
 			self.oc.write("&(")
-			self.oc.ec.possibleRefExpr(a.Left[0].Model)
+			self.oc.ec.possibleRefExpr(value)
 			self.oc.write("), ")
 		} else {
 			self.oc.write("nullptr, ")
 		}
-		if a.Left[1] != nil {
+		if ok != nil {
 			self.oc.write("&(")
-			self.oc.ec.possibleRefExpr(a.Left[1].Model)
+			self.oc.ec.possibleRefExpr(ok)
 			self.oc.write(")")
 		} else {
 			self.oc.write("nullptr")
@@ -1109,53 +1158,133 @@ impl scopeCoder {
 	}
 
 	// Handles channel receive expression assignments like; data, ok := <-c
-	fn chanRecvAssign(mut &self, mut a: &sema::MultiAssign) {
-		if a.Left[0] == nil && a.Left[1] == nil {
+	// The |value| and |ok| are nil if ignored.
+	fn chanRecvAssign(mut &self, mut cr: &sema::ChanRecv, mut value: cst::Expr, mut ok: cst::Expr) {
+		if value == nil && ok == nil {
 			// Expression is like: _, _ = <-c
 			// Handle as plain expression.
-			self.oc.ec.chanRecv(a.Right.(&sema::ChanRecv), nil)
+			self.oc.ec.chanRecv(cr, nil)
 			return
 		}
-		if a.Left[0] != nil {
+		if value != nil {
 			// Received data assigned to this.
-			self.oc.ec.possibleRefExpr(a.Left[0].Model)
+			self.oc.ec.possibleRefExpr(value)
 			self.oc.write(" = ")
 		}
-		let mut ok: fn() = nil
-		if a.Left[1] != nil {
+		let mut okArg: fn() = nil
+		if ok != nil {
 			// The |ok| parameter found.
 			// Pass the memory of the lvalue to the receiver function.
-			ok = fn|| {
+			okArg = fn|| {
 				self.oc.write("&(")
-				self.oc.ec.possibleRefExpr(a.Left[1].Model)
+				self.oc.ec.possibleRefExpr(ok)
 				self.oc.write(")")
 			}
 		}
-		self.oc.ec.chanRecv(a.Right.(&sema::ChanRecv), ok)
+		self.oc.ec.chanRecv(cr, okArg)
 	}
 
-	fn typeAssertionAssign(mut &self, mut a: &sema::MultiAssign) {
-		mut ce := a.Right.(&sema::TypeAssertionExpr)
+	// Handles type assertion assignments like; v, ok = x.(T)
+	// The |value| and |ok| are nil if ignored.
+	fn typeAssertionAssign(mut &self, mut ce: &sema::TypeAssertionExpr, mut value: cst::Expr, mut ok: cst::Expr) {
 		mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.DynAssertAssign, ce.Expr.Type, ce.Type)
 		self.oc.ic.funcIns(&self.oc.Buf, f)
 		self.oc.write("(")
-		self.assignLeft(ce.Expr.Model)
+		self.oc.ec.possibleRefExpr(ce.Expr.Model)
 		self.oc.write(", ")
-		if a.Left[0] != nil {
+		if value != nil {
 			self.oc.write("&(")
-			self.oc.ec.possibleRefExpr(a.Left[0].Model)
+			self.oc.ec.possibleRefExpr(value)
 			self.oc.write("), ")
 		} else {
 			self.oc.write("nullptr, ")
 		}
-		if a.Left[1] != nil {
+		if ok != nil {
 			self.oc.write("&(")
-			self.oc.ec.possibleRefExpr(a.Left[1].Model)
+			self.oc.ec.possibleRefExpr(ok)
 			self.oc.write(")")
 		} else {
 			self.oc.write("nullptr")
 		}
 		self.oc.write(")")
+	}
+
+	// Writes the expression of a two-valued assignment: map lookup,
+	// type assertion or channel receive. Results are written to |value| and |ok|.
+	fn commaOkExpr(mut &self, mut r: cst::Expr, mut value: cst::Expr, mut ok: cst::Expr) {
+		match type r {
+		| &sema::IndexingExpr:
+			self.mapLookupAssign(r.(&sema::IndexingExpr), value, ok)
+		| &sema::TypeAssertionExpr:
+			self.typeAssertionAssign(r.(&sema::TypeAssertionExpr), value, ok)
+		| &sema::ChanRecv:
+			self.chanRecvAssign(r.(&sema::ChanRecv), value, ok)
+		|:
+			panic("cxx: this panic call should be unreachable")
+		}
+	}
+
+	// Handles two-valued assignments, see [scopeCoder.commaOkExpr].
+	// The |valueType| is the type of the first value of the right expression.
+	//
+	// If any target is a map element, results are stored into temporaries and
+	// assigned afterwards. So keys are not inserted before the right expression
+	// is evaluated, and no pointer into a map is held during the evaluation.
+	fn commaOkAssign(mut &self, mut a: &sema::MultiAssign, mut valueType: &sema::Type) {
+		mut targets := make([]cst::Expr, 2)
+		mut buffered := false
+		for (i, mut l) in a.Left {
+			if l != nil {
+				targets[i] = l.Model
+				buffered = buffered || isMapElem(targets[i])
+			}
+		}
+		if !buffered {
+			self.commaOkExpr(a.Right, targets[0], targets[1])
+			return
+		}
+
+		self.oc.write("{\n")
+		self.oc.addIndent()
+
+		mut temps := make([]cst::Expr, 2)
+		mut elemTypes := make([]&sema::Type, 2)
+		for (i, mut l) in a.Left {
+			if l == nil {
+				continue
+			}
+			elemTypes[i] = l.Type
+			if i == 0 {
+				elemTypes[i] = valueType
+			}
+			let mut sb: strings::Builder
+			self.oc.ic.toOut(&sb, assignArgName, uintptr(i))
+			temps[i] = sb.String()
+			self.oc.indent()
+			self.oc.tc.kind(&self.oc.Buf, elemTypes[i])
+			self.oc.write(" ")
+			self.oc.write(sb.String())
+			self.oc.write(" = ")
+			self.oc.ec.initExpr(elemTypes[i])
+			self.oc.write(";\n")
+		}
+
+		self.oc.indent()
+		self.commaOkExpr(a.Right, temps[0], temps[1])
+		self.oc.write(";\n")
+
+		for (i, mut l) in a.Left {
+			if l == nil {
+				continue
+			}
+			self.oc.indent()
+			self.pureAssign(nil, token::ASSIGN, "=", l.Model, l.Type, temps[i], elemTypes[i])
+			self.oc.write(";\n")
+		}
+
+		self.oc.doneIndent()
+		self.oc.indent()
+		self.oc.write("}")
 	}
 
 	fn multiAssign(mut &self, mut a: &sema::MultiAssign) {
@@ -1170,13 +1299,15 @@ impl scopeCoder {
 		let mut r: cst::Expr = a.Right
 		match type r {
 		| &sema::IndexingExpr:
-			self.mapLookupAssign(a)
+			mut iem := r.(&sema::IndexingExpr)
+			self.commaOkAssign(a, iem.Expr.Type.Map().Value)
 			return
 		| &sema::TypeAssertionExpr:
-			self.typeAssertionAssign(a)
+			self.commaOkAssign(a, r.(&sema::TypeAssertionExpr).Type)
 			return
 		| &sema::ChanRecv:
-			self.chanRecvAssign(a)
+			mut cr := r.(&sema::ChanRecv)
+			self.commaOkAssign(a, cr.Expr.Type.Chan().Value)
 			return
 		| &sema::TupleExpr:
 			self.multiAssignTuple(a)
@@ -1506,16 +1637,29 @@ impl scopeCoder {
 			| &sema::Assign:
 				mut assign := case.Stmt.(&sema::Assign)
 
-				data = "*__var_" + caseHex // * prefix is a placeholder for memory address data.
 				value = assign.Right.Model
-
-				// Evaluate the memory address to receive the data.
 				self.oc.indent()
-				self.oc.tc.kind(&self.oc.Buf, assign.Left.Type)
-				self.oc.write(" ")
-				self.oc.write(data)
-				self.oc.write("=&")
-				self.oc.ec.possibleRefExpr(assign.Left.Model)
+				if isMapElem(assign.Left.Model) {
+					// Receive into a temporary. The map element is assigned
+					// only if this case is selected.
+					// See issue #309.
+					data = "__var_" + caseHex
+					mut elem := assign.Right.Model.(&sema::ChanRecv).Expr.Type.Chan().Value
+					self.oc.tc.kind(&self.oc.Buf, elem)
+					self.oc.write(" ")
+					self.oc.write(data)
+					self.oc.write("=")
+					self.oc.ec.initExpr(elem)
+				} else {
+					data = "*__var_" + caseHex // * prefix is a placeholder for memory address data.
+
+					// Evaluate the memory address to receive the data.
+					self.oc.tc.kind(&self.oc.Buf, assign.Left.Type)
+					self.oc.write(" ")
+					self.oc.write(data)
+					self.oc.write("=&")
+					self.oc.ec.possibleRefExpr(assign.Left.Model)
+				}
 				self.oc.write(";\n")
 			|:
 				panic("unreachable")
@@ -1609,6 +1753,17 @@ impl scopeCoder {
 			self.oc.write(":\n")
 			self.oc.addIndent()
 			self.oc.indent()
+
+			// See issue #309.
+			mut assign, isAssign := case.Stmt.(&sema::Assign)
+			if isAssign && isMapElem(assign.Left.Model) {
+				mut elem := assign.Right.Model.(&sema::ChanRecv).Expr.Type.Chan().Value
+				temp := "__var_" + conv::FormatUint(u64(uintptr(case)), 16)
+				self.pureAssign(nil, token::ASSIGN, "=", assign.Left.Model, assign.Left.Type, temp, elem)
+				self.oc.write(";\n")
+				self.oc.indent()
+			}
+
 			self.scope(case.Scope)
 			self.oc.write("\n")
 			self.oc.indent()

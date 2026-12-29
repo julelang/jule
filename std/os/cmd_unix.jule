@@ -28,7 +28,7 @@ fn cmdsetenv(mut &envv: *[]string)! {
 			throw sys::Errno(sys::EINVAL)
 		}
 		if len(env)-i == 1 {
-			(*envv)[j] = env[:i] + "=\x00"
+			(*envv)[j] = env[:i] + "=" // NUL will be appended by the syscall.
 		}
 	}
 }
@@ -69,13 +69,13 @@ impl Cmd {
 			}
 
 			// Call dup for standard input/output if they are different.
-			if stdin.fd.File != u64(sys::STDIN) {
+			if stdin.fd.File != i64(sys::STDIN) {
 				sys::Dup2(int(stdin.fd.File), int(sys::STDIN)) catch { writeErrAndExit(error.(sys::Errno)) }
 			}
-			if stdout.fd.File != u64(sys::STDOUT) {
+			if stdout.fd.File != i64(sys::STDOUT) {
 				sys::Dup2(int(stdout.fd.File), int(sys::STDOUT)) catch { writeErrAndExit(error.(sys::Errno)) }
 			}
-			if stderr.fd.File != u64(sys::STDERR) {
+			if stderr.fd.File != i64(sys::STDERR) {
 				sys::Dup2(int(stderr.fd.File), int(sys::STDERR)) catch { writeErrAndExit(error.(sys::Errno)) }
 			}
 
@@ -87,16 +87,41 @@ impl Cmd {
 		} else {
 			// We are in the parent process.
 			sys::Close(pipe1)!
-			// Read from pipe0, if any.
+			// Read child error status from pipe.
+			let mut err: any
 			let mut buf: [16]byte
-			n := sys::Read(pipe0, unsafe::Slice(&buf[0], len(buf), len(buf)))!
+			let mut n: int
+			for {
+				n = sys::Read(pipe0, unsafe::Slice(&buf[0], len(buf), len(buf))) catch {
+					if error == sys::EINTR {
+						continue
+					}
+					err = error
+					use 0
+				}
+				break
+			}
 			sys::Close(pipe0)!
 			// We received data from child process, this is an error code.
 			// Return error as sys::Errno.
-			if n != 0 {
+			if err != nil || n != 0 {
+				// Child failed; wait for it to exit, to make sure
+				// the zombies don't accumulate.
+				// See issue #301.
+				pid := self.attrs.pid
 				self.attrs.pid = invalidPid
-				code, _ := unsafe { conv::AtoiBp(&buf[0], n) }
-				throw sys::Errno(code)
+				ignoringEINTR2(fn()!: i32 {
+					mut wstatus := i32(0)
+					sys::Waitpid(pid, &wstatus, 0)?
+					return wstatus
+				}) catch {}
+
+				if n != 0 {
+					code, _ := unsafe { conv::AtoiBp(&buf[0], n) }
+					throw sys::Errno(code)
+				}
+
+				unsafe throw err
 			}
 		}
 	}

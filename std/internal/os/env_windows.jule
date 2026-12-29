@@ -2,12 +2,13 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
-use "std/integ"
 use "std/runtime"
 use "std/sys"
 
 fn lookupenv(key: string): (val: string, found: bool) {
-	keyPtr := integ::UTF16FromString(key)
+	keyPtr := sys::UTF16FromString(key) catch {
+		return "", false
+	}
 	mut n := u32(100)
 	for {
 		mut b := make([]u16, n)
@@ -16,14 +17,14 @@ fn lookupenv(key: string): (val: string, found: bool) {
 			return "", false
 		}
 		if n <= u32(len(b)) {
-			return integ::UTF16ToString(b[:n]), true
+			return sys::UTF16ToString(b[:n]), true
 		}
 	}
 }
 
 fn setenv(key: string, val: string)! {
-	keyPtr := integ::UTF16FromString(key)
-	valPtr := integ::UTF16FromString(val)
+	keyPtr := sys::UTF16FromString(key)?
+	valPtr := sys::UTF16FromString(val)?
 	ok := unsafe { sys::SetEnvironmentVariable(&keyPtr[0], &valPtr[0]) }
 	if !ok {
 		throw sys::GetLastErrno()

@@ -161,6 +161,12 @@ fn udpBind(network: Network, addr: string)!: &UDPConn {
 		}
 	}
 	conn.fd, conn.v6 = internetSocket(network, "listen", udpAddr, sys::SOCK_DGRAM, 0)?
+	// The kernel picks the port if the requested one is 0.
+	// See issue #296.
+	conn.Addr.Port = boundPort(conn.fd.Handle()) catch {
+		conn.fd.Close() catch {}
+		throw error
+	}
 	return new(UDPConn, conn)
 }
 

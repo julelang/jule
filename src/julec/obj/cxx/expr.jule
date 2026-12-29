@@ -213,19 +213,9 @@ impl exprCoder {
 		self.oc.write(yVar)
 		self.oc.write(" = ")
 		self.possibleRefExpr(r)
-		self.oc.write("; if (")
-		self.oc.write(yVar)
-		self.oc.write(` == 0) __jule_panicString(`)
-		stringLitF(&self.oc.Buf, fn|| {
-			self.oc.write("\"runtime: divide by zero")
-			mut len := 23 // runtime: divide by zero
-			self.oc.write("\\nlocation: ")
-			len += 11 // \nlocation:
-			len += unsafe { self.oc.locInfo(loc) }
-			self.oc.write("\"")
-			return len
-		})
-		self.oc.write("); ((")
+		self.oc.write("; ")
+		self.divByZeroGuard(loc, yVar)
+		self.oc.write("((")
 		self.oc.tc.kind(&self.oc.Buf, lt)
 		self.oc.write(")(")
 		self.oc.write(xVar)
@@ -239,6 +229,23 @@ impl exprCoder {
 		}
 		self.oc.write(yVar)
 		self.oc.write(")); })")
+	}
+
+	// Writes the statement which panics if the integer divisor yVar is zero.
+	fn divByZeroGuard(mut &self, loc: &token::Token, yVar: string) {
+		self.oc.write("if (")
+		self.oc.write(yVar)
+		self.oc.write(` == 0) __jule_panicString(`)
+		stringLitF(&self.oc.Buf, fn|| {
+			self.oc.write("\"runtime: divide by zero")
+			mut len := 23 // runtime: divide by zero
+			self.oc.write("\\nlocation: ")
+			len += 11 // \nlocation:
+			len += unsafe { self.oc.locInfo(loc) }
+			self.oc.write("\"")
+			return len
+		})
+		self.oc.write("); ")
 	}
 
 	// Tries to handle binary expressions with dynamic types and reports whether
@@ -441,6 +448,42 @@ impl exprCoder {
 		self._unsafeBinary(&self.oc.Buf, *m.Left, *m.Right, m.Op.ID, m.Op.Kind)
 	}
 
+	// Writes the guard for negative shift amounts, if the amount is signed.
+	fn negShiftGuard(mut &self, op: &token::Token, yVar: string, mut rt: &sema::Type) {
+		if types::IsSigInt(rt.String()) {
+			// Generate negative shift amount guard for signed amount operand.
+			self.oc.write("if (")
+			self.oc.write(yVar)
+			self.oc.write(" < 0) [[unlikely]] { __jule_panicString(")
+			stringLitF(&self.oc.Buf, fn|| {
+				self.oc.write("\"runtime: negative shift amount\\nlocation: ")
+				mut len := 41 // runtime error message
+				len += self.oc.locInfo(op)
+				self.oc.write("\"")
+				return len
+			})
+			self.oc.write("); } ")
+		}
+	}
+
+	// Writes the result of the safe shift of xVar by yVar.
+	// The minimum supported C++ standard is C++20 for Jule.
+	// We do not have to handle the >> operator with extra effort since C++20
+	// guarantees its behavior is arithmetic right shift.
+	fn shiftValue(mut &self, mut lt: &sema::Type, xVar: string, op: string, yVar: string) {
+		self.oc.write("((")
+		self.oc.tc.kind(&self.oc.Buf, lt)
+		self.oc.write(")(")
+		self.oc.write(yVar)
+		self.oc.write(" >= ")
+		self.oc.write(conv::Itoa(types::BitSizeOf(lt.Prim().Kind)))
+		self.oc.write(" ? 0 : ")
+		self.oc.write(xVar)
+		self.oc.write(op)
+		self.oc.write(yVar)
+		self.oc.write("))")
+	}
+
 	fn shl(mut &self,
 		op: &token::Token,
 		mut l: cst::Expr, mut lt: &sema::Type,
@@ -474,31 +517,9 @@ impl exprCoder {
 		self.oc.write(" = ")
 		self.possibleRefExpr(r)
 		self.oc.write("; ")
-		if types::IsSigInt(rt.String()) {
-			// Generate negative shift amount guard for signed amount operand.
-			self.oc.write("if (")
-			self.oc.write(yVar)
-			self.oc.write(" < 0) [[unlikely]] { __jule_panicString(")
-			stringLitF(&self.oc.Buf, fn|| {
-				self.oc.write("\"runtime: negative shift amount\\nlocation: ")
-				mut len := 41 // runtime error message
-				len += self.oc.locInfo(op)
-				self.oc.write("\"")
-				return len
-			})
-			self.oc.write("); } ")
-		}
-		self.oc.write("((")
-		self.oc.tc.kind(&self.oc.Buf, lt)
-		self.oc.write(")(")
-		self.oc.write(yVar)
-		self.oc.write(" >= ")
-		self.oc.write(conv::Itoa(types::BitSizeOf(lt.Prim().Kind)))
-		self.oc.write(" ? 0 : ")
-		self.oc.write(xVar)
-		self.oc.write(" << ")
-		self.oc.write(yVar)
-		self.oc.write(")); })")
+		self.negShiftGuard(op, yVar, rt)
+		self.shiftValue(lt, xVar, " << ", yVar)
+		self.oc.write("; })")
 	}
 
 	fn shr(mut &self,
@@ -534,34 +555,9 @@ impl exprCoder {
 		self.oc.write(" = ")
 		self.possibleRefExpr(r)
 		self.oc.write("; ")
-		if types::IsSigInt(rt.String()) {
-			// Generate negative shift amount guard for signed amount operand.
-			self.oc.write("if (")
-			self.oc.write(yVar)
-			self.oc.write(" < 0) [[unlikely]] { __jule_panicString(")
-			stringLitF(&self.oc.Buf, fn|| {
-				self.oc.write("\"runtime: negative shift amount\\nlocation: ")
-				mut len := 41 // runtime error message
-				len += self.oc.locInfo(op)
-				self.oc.write("\"")
-				return len
-			})
-			self.oc.write("); } ")
-		}
-		// The minimum supported C++ standard is C++20 for Jule.
-		// We do not have to handle this operator with extra effort since C++20
-		// guarantees behavior of the operator `>>` is arithmetic right shift.
-		self.oc.write(" ((")
-		self.oc.tc.kind(&self.oc.Buf, lt)
-		self.oc.write(")(")
-		self.oc.write(yVar)
-		self.oc.write(" >= ")
-		self.oc.write(conv::Itoa(types::BitSizeOf(lt.Prim().Kind)))
-		self.oc.write(" ? 0 : ")
-		self.oc.write(xVar)
-		self.oc.write(" >> ")
-		self.oc.write(yVar)
-		self.oc.write(")); })")
+		self.negShiftGuard(op, yVar, rt)
+		self.shiftValue(lt, xVar, " >> ", yVar)
+		self.oc.write("; })")
 	}
 
 	fn binary(mut &self, mut m: &sema::BinaryExpr) {

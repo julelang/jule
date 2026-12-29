@@ -33,4 +33,86 @@ fn main() {
 	})
 	_ = make(map[int]string)
 	_ = make(map[int]string, 10)
+
+	testIssue307_1()
+	testIssue307_2()
+
+	testIssue309_1()
+	testIssue309_2()
+	testIssue309_3()
+	testIssue309_4()
+}
+
+fn testIssue307_1() {
+	let m: map[int]map[int]int = nil
+	v, ok := m[1][2]
+	if v != 0 || ok {
+		panic("nil nested map lookup")
+	}
+	let src: map[int]any = nil
+	iv, iok := src[99].(int)
+	if iv != 0 || iok {
+		panic("nil map assertion lookup")
+	}
+}
+
+fn testIssue307_2() {
+	m := map[int]map[int]int{1: {2: 20}}
+	v, ok := m[1][2]
+	if v != 20 || !ok {
+		panic("lookup failed")
+	}
+	_, _ = m[99][1]
+	if len(m) != 1 {
+		panic("nested map read inserted entry")
+	}
+	src := map[int]any{1: any(5)}
+	iv, iok := src[99].(int)
+	if iv != 0 || iok {
+		panic("type assertion wrong")
+	}
+	if len(src) != 1 {
+		panic("map type assertion read inserted entry")
+	}
+}
+
+fn testIssue309_1() {
+	let x: any = 7
+	mut dst := make(map[int]int)
+	mut ok := false
+	dst[0], ok = x.(int)
+	println(dst[0])
+	println(ok)
+}
+
+fn testIssue309_2() {
+	c := make(chan int, 1)
+	c <- 7
+	mut m := make(map[int]int)
+	mut ok := false
+	m[0], ok = <-c
+	println(m[0])
+	println(ok)
+}
+
+fn testIssue309_3() {
+	src := map[int]int{1: 7}
+	mut dst := make(map[int]int)
+	mut ok := false
+	dst[0], ok = src[1]
+	println(dst[0])
+	println(ok)
+}
+
+fn testIssue309_4() {
+	c := make(chan int, 1)
+	c <- 7
+	mut m := map[int]int{0: 0}
+	select {
+	| m[0] = <-c:
+		println("recv")
+	|:
+		println("default")
+	}
+	println(m[0])
 }

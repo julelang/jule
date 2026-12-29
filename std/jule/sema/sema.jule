@@ -64,6 +64,41 @@ fn isValidModelForRef(mut m: Expr): bool {
 	}
 }
 
+// Reports whether the expression is a part of a map element:
+// a field of a struct or an element of an array which is stored in a map.
+// Such as m[k].x, m[k].x.y, m[k][i] or m[k].arr[i].
+// Reports false for the map element itself (m[k]).
+//
+// Map indexing does not yield the memory of the element, it yields a copy of it.
+// So, a part of a map element cannot be assigned or addressed.
+// Parts reached through a pointer, smart pointer, slice or map stored in the
+// element are not considered, because they do not belong to the element.
+fn isPartOfMapElem(mut m: Expr): bool {
+	mut part := false
+	for {
+		match type m {
+		| &StructSubIdentExpr:
+			mut model := m.(&StructSubIdentExpr)
+			if model.Field == nil || model.Expr.Type.Struct() == nil {
+				return false
+			}
+			m = model.Expr.Model
+		| &IndexingExpr:
+			mut index := m.(&IndexingExpr)
+			if index.Expr.Type.Map() != nil {
+				return part
+			}
+			if index.Expr.Type.Array() == nil {
+				return false
+			}
+			m = index.Expr.Model
+		|:
+			return false
+		}
+		part = true
+	}
+}
+
 fn compilerErr(file: &token::FileSet, token: &token::Token, line: bool, fmt: string, args: ...any): log::Log {
 	mut log := log::Log{
 		Kind:   log::Error,

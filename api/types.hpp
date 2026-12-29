@@ -30,7 +30,7 @@ using __jule_F32 = float;
 using __jule_F64 = double;
 using __jule_Bool = bool;
 
-#ifdef ARCH_X32
+#ifdef __JULE_ARCH_X32
 using __jule_Uint = std::uint32_t;
 using __jule_Int = std::int32_t;
 using __jule_Uintptr = std::uint32_t;
