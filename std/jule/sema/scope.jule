@@ -640,10 +640,11 @@ impl scopeChecker {
 		// Variable v is a scope variable and scope variables will not collect
 		// references for themselves. So, if any reference exist for v,
 		// push the references to scope owner's referencer.
-		if v.AST.Flags&ast::F_CONST != 0 {
-			mut refers := self.getOwnerRefers()
-			v.Refers = refers
-		}
+		//
+		// This is necessary for all variables, not only for constants; implicit
+		// casting of the initializer value may require runtime function instances.
+		// See issue #310.
+		v.Refers = self.getOwnerRefers()
 		defer { v.Refers = nil }
 
 		self.s.evalVarValue(v, self)
