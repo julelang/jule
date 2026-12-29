@@ -22,7 +22,7 @@ const maxRW = 1 << 30
 struct FD {
 	// The file descriptor should be compatible
 	// with pointers and other integer kinds such as UNIX file descriptors.
-	File:  u64
+	File:  i64
 	Flags: int
 
 	// Whether this is a streaming descriptor,
@@ -35,6 +35,15 @@ struct FD {
 }
 
 impl FD {
+	// Returns new FD by file and kind.
+	fn New(file: i64, flags: int)!: &FD {
+		mut f := &FD{
+			File:  file,
+			Flags: flags,
+		}
+		return f
+	}
+
 	fn Init(mut *self)! {}
 
 	// Writes bytes to the file descriptor and returns written byte count.
@@ -210,6 +219,8 @@ impl FD {
 	fn Close(mut *self)! {
 		// All kinds are supports the Close function.
 		sys::Close(int(self.File))?
+		// Invalidate fd. See issue #300.
+		self.File = -1
 	}
 }
 
