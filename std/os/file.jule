@@ -146,9 +146,13 @@ fn ReadFile(path: string)!: []byte {
 // Calls internally `File.Open`, `File.Write`, `File.Close` and forwards any error.
 fn WriteFile(path: string, data: []byte, perm: FileMode)! {
 	mut f := OpenFile(path, O_WRONLY|O_CREATE|O_TRUNC, perm)?
-	f.Write(data) catch {
+	n := f.Write(data) catch {
 		f.Close() catch {}
 		throw error
+	}
+	if n < len(data) {
+		f.Close() catch {}
+		throw io::ErrShortWrite
 	}
 	f.Close()?
 }

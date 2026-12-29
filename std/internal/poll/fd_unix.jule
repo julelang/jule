@@ -66,14 +66,9 @@ impl FD {
 				max = n + maxRW
 			}
 			part := buf[n:max]
-			nn := ignoringEINTRIO2(sys::Write, int(self.File), part) catch {
-				if n > 0 {
-					return n
-				}
-				throw error
-			}
+			nn := ignoringEINTRIO2(sys::Write, int(self.File), part)?
 			if nn == 0 {
-				throw io::ErrUnexpectedEOF
+				throw io::ErrShortWrite
 			}
 			if nn > 0 {
 				if nn > max-n {
@@ -82,7 +77,7 @@ impl FD {
 					// If we don't check this we will panic
 					// with slice bounds out of range.
 					// Use a more informative panic.
-					panic("invalid return from write: got " + conv::Itoa(n) + " from a write of " + conv::Itoa(max-nn))
+					panic("invalid return from write: got " + conv::Itoa(nn) + " from a write of " + conv::Itoa(max-n))
 				}
 				n += nn
 				if n == len(buf) {
