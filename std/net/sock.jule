@@ -96,6 +96,15 @@ fn getSocketAddr(handle: poll::NetHandle, addr: uintptr, len: sys::Socklen)! {
 	sys::Getsockname(handle, addr, len)?
 }
 
+// Returns the local port of a bound socket.
+fn boundPort(handle: poll::NetHandle)!: int {
+	// The port has the same offset in IPv4 and IPv6 socket addresses,
+	// and the IPv6 one is large enough to hold both.
+	mut sockaddr := sys::RawSockaddrInet6{}
+	getSocketAddr(handle, uintptr(&sockaddr), sys::Socklen(sizeof(sockaddr)))?
+	return int(net::Ntohs(int(sockaddr.Port)))
+}
+
 fn internetSocket(network: Network, mode: string, mut addr: addr, sotype: int, timeout: time::Duration)!: (fd: &netFD, ipv6: bool) {
 	const match runtime::OS {
 	| "freebsd" | "windows" | "openbsd":
