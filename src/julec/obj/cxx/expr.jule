@@ -1129,7 +1129,7 @@ impl exprCoder {
 		self.pushCallInf(m)
 		if m.Func.Flags&sema::F_AS_ANON != 0 &&
 			m.Func.Flags&sema::F_ANON == 0 &&
-			m.Expr == m.Func {
+			isFuncUsedAsAnonInCall(m) {
 			// Function used as anonymous.
 			// So pass nullptr to ctx parameter.
 			// Do not pass nullptr if function is anonymous,
@@ -2868,4 +2868,15 @@ fn isFallibleResult(mut m: cst::Expr): (fc: &sema::FuncCallExpr) {
 		fc = nil
 	}
 	return
+}
+
+fn isFuncUsedAsAnonInCall(m: &sema::FuncCallExpr): bool {
+	if m.Expr == m.Func {
+		return true
+	}
+	if m.Func.Decl != nil && m.Func.Decl.AST.Flags&ast::F_STATIC != 0 {
+		_, ok := m.Expr.(&sema::StructStaticIdentExpr)
+		return ok
+	}
+	return false
 }
