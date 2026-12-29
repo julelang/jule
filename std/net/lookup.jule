@@ -606,10 +606,9 @@ fn juleLookupIP(net: Network, host: string)!: []IPAddr {
 	serversLen := u32(len(conf.servers))
 
 	let mut query: []byte // will be allocated once and grow if needed
-	let mut buf: []byte   // will be allocated once and grow if needed
-	if network == Network.UDP {
-		buf = make([]byte, maxDNSPacketSize)
-	}
+	// UDP reads a whole datagram into buf. TCP reads the 2-byte length prefix
+	// into it first, then grows it if the response does not fit.
+	mut buf := make([]byte, maxDNSPacketSize)
 	mut i := u32(0)
 	for i < serversLen; i++ {
 		server := conf.servers[(serverOffset+i)%serversLen]
