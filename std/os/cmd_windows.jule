@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
-use "std/integ"
 use "std/integ/c"
 use "std/internal/os/filepathlite"
 use "std/internal/sys/windows"
@@ -69,8 +68,8 @@ struct cmdAttrs {
 
 impl Cmd {
 	fn spawnCmd(*self, path: string, stdin: &File, stdout: &File, stderr: &File)! {
-		utf16path := integ::UTF16FromString(path)
-		argv := integ::UTF16FromString(makeCmdLine(self.args()))
+		utf16path := sys::UTF16FromString(path)?
+		argv := sys::UTF16FromString(makeCmdLine(self.args()))?
 
 		mut env := self.env()?
 		envblock := createEnvBlock(env)?
@@ -79,7 +78,7 @@ impl Cmd {
 		mut utf16dir := []u16(nil)
 		mut dirp := (*u16)(nil)
 		if self.Dir != "" {
-			utf16dir = integ::UTF16FromString(self.Dir)
+			utf16dir = sys::UTF16FromString(self.Dir)?
 			dirp = &utf16dir[0]
 		}
 
@@ -218,8 +217,7 @@ fn appendEscapeArg(mut &s: *strings::Builder, arg: string) {
 // Builds a command line out of args by escaping "special"
 // characters and joining the arguments with spaces.
 fn makeCmdLine(args: []string): string {
-	mut s := strings::Builder{}
-	s.Grow(1 << 4)
+	let mut s: strings::Builder
 	for _, arg in args {
 		if s.Len() > 0 {
 			s.WriteByte(' ')!

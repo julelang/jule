@@ -93,17 +93,17 @@ fn decodeWTF16(s: []u16, mut buf: []byte): []byte {
 }
 
 // Returns the UTF-16 encoding of the UTF-8 string
-// s, with a terminating NUL added. If s includes NUL
-// character at any location, ignores followed characters.
-fn UTF16FromString(mut s: string): []u16 {
+// s, with a terminating NUL added. If s contains a NUL byte at
+// any location, it throws EINVAL.
+// Unpaired surrogates are encoded using WTF-8.
+fn UTF16FromString(mut s: string)!: []u16 {
 	// In the worst case all characters require two u16.
 	// Also account for the terminating NUL character.
 	// See: C Strings and Windows UTF16.
 	const NUL = 0
-	for i, b in s {
+	for _, b in s {
 		if b == NUL {
-			s = s[:i]
-			break
+			throw EINVAL
 		}
 	}
 	// Valid UTF-8 characters between 1 and 3 bytes require one u16.
@@ -191,14 +191,13 @@ fn BytePtrToString(s: *byte): string {
 }
 
 // Returns s as NUL terminated byte slice which is able to be used safely as
-// NUL terminated string pointer. If s contains NUL termination at any location,
-// accepts NUL termination is the end of s and skips following bytes.
-fn BytesFromString(s: string): []byte {
-	for i, c in []byte(s) {
-		if c == 0 {
-			mut bytes := make([]byte, i+1)
-			copy(bytes, s[:len(bytes)])
-			return bytes
+// NUL terminated string pointer. If s contains a NUL byte at any
+// location, it throws EINVAL.
+fn ByteSliceFromString(s: string)!: []byte {
+	mut i := 0
+	for i < len(s); i++ {
+		if s[i] == 0 {
+			throw EINVAL
 		}
 	}
 	mut bytes := make([]byte, len(s)+1)

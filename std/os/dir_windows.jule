@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
-use "std/integ"
 use "std/internal/os/filepathlite"
 use "std/sys"
 
 fn readDir(path: string)!: (dirents: []DirEntry) {
-	utf16Path := integ::UTF16FromString(filepathlite::Join(path, "*"))
+	utf16Path := sys::UTF16FromString(filepathlite::Join(path, "*"))?
 	mut data := sys::Win32FindData{}
 	handle := unsafe { sys::FindFirstFile(&utf16Path[0], &data) }
 	if handle == sys::InvalidHandle {
@@ -15,7 +14,7 @@ fn readDir(path: string)!: (dirents: []DirEntry) {
 	}
 	for {
 		mut entry := DirEntry{
-			Name: unsafe { integ::UTF16PtrToString(&data.FileName[0]) },
+			Name: unsafe { sys::UTF16PtrToString(&data.FileName[0]) },
 		}
 		entry.Stat = Stat(filepathlite::Join(path, entry.Name))?
 		dirents = append(dirents, entry)
@@ -31,14 +30,14 @@ fn mkdir(path: string)! {
 	// NOTICE
 	// Also can has EMLINK error-code.
 	// Make sure this situation should documented or not.
-	utf16Path := integ::UTF16FromString(path)
+	utf16Path := sys::UTF16FromString(path)?
 	if unsafe { !sys::CreateDirectory(&utf16Path[0]) } {
 		throw sys::GetLastErrno()
 	}
 }
 
 fn rmdir(path: string)! {
-	utf16Path := integ::UTF16FromString(path)
+	utf16Path := sys::UTF16FromString(path)?
 	if unsafe { !sys::RemoveDirectory(&utf16Path[0]) } {
 		throw sys::GetLastErrno()
 	}
