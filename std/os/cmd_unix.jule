@@ -87,16 +87,41 @@ impl Cmd {
 		} else {
 			// We are in the parent process.
 			sys::Close(pipe1)!
-			// Read from pipe0, if any.
+			// Read child error status from pipe.
+			let mut err: any
 			let mut buf: [16]byte
-			n := sys::Read(pipe0, unsafe::Slice(&buf[0], len(buf), len(buf)))!
+			let mut n: int
+			for {
+				n = sys::Read(pipe0, unsafe::Slice(&buf[0], len(buf), len(buf))) catch {
+					if error == sys::EINTR {
+						continue
+					}
+					err = error
+					use 0
+				}
+				break
+			}
 			sys::Close(pipe0)!
 			// We received data from child process, this is an error code.
 			// Return error as sys::Errno.
-			if n != 0 {
+			if err != nil || n != 0 {
+				// Child failed; wait for it to exit, to make sure
+				// the zombies don't accumulate.
+				// See issue #301.
+				pid := self.attrs.pid
 				self.attrs.pid = invalidPid
-				code, _ := unsafe { conv::AtoiBp(&buf[0], n) }
-				throw sys::Errno(code)
+				ignoringEINTR2(fn()!: i32 {
+					mut wstatus := i32(0)
+					sys::Waitpid(pid, &wstatus, 0)?
+					return wstatus
+				}) catch {}
+
+				if n != 0 {
+					code, _ := unsafe { conv::AtoiBp(&buf[0], n) }
+					throw sys::Errno(code)
+				}
+
+				unsafe throw err
 			}
 		}
 	}
