@@ -11,6 +11,18 @@ fn closeFunc(h: poll::NetHandle)! {
 	sys::CloseSocket(sys::Handle(h))?
 }
 
+fn newFD(h: poll::NetHandle, flags: int, sotype: int): &netFD {
+	mut pfd := &poll::FD{
+		File:          u64(h),
+		Flags:         flags,
+		IsStream:      sotype == sys::SOCK_STREAM,
+		ZeroReadIsEOF: sotype != sys::SOCK_DGRAM && sotype != sys::SOCK_RAW,
+	}
+	return &netFD{
+		pfd: pfd,
+	}
+}
+
 impl netFD {
 	#disable nilptr
 	fn connect(mut *self, ipv: int, sockaddr: uintptr, socksize: sys::Socklen, timeout: time::Duration)! {
