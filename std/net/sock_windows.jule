@@ -39,11 +39,17 @@ fn maxListenerBacklog(): int {
 	return sys::SOMAXCONN
 }
 
-fn setDefaultSockopts(handle: poll::NetHandle)! {
+fn setDefaultSockopts(handle: poll::NetHandle, sotype: int, family: int)! {
 	// On Windows, overlapped mode is non-blocking.
 	// Created sockets use WSA_FLAG_NO_HANDLE_INHERIT,
 	// which is equals to CloseOnExec on UNIX.
 	openSocketBlockingMode(handle)?
+
+	if (sotype == sys::SOCK_DGRAM || sotype == sys::SOCK_RAW) && family != sys::AF_UNIX && family != sys::AF_INET6 {
+		// Allow broadcast.
+		_true := i32(1)
+		sys::Setsockopt(handle, sys::SOL_SOCKET, sys::SO_BROADCAST, uintptr(&_true), 4)?
+	}
 }
 
 fn setDefaultListenerSockopts(handle: poll::NetHandle)! {

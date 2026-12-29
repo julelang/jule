@@ -10,9 +10,15 @@ fn syssocket(domain: int, typ: int, proto: int)!: poll::NetHandle {
 	return sys::Socket(domain, typ, proto)?
 }
 
-fn setDefaultSockopts(handle: poll::NetHandle)! {
+fn setDefaultSockopts(handle: poll::NetHandle, sotype: int, family: int)! {
 	sys::CloseOnExec(handle)
 	sys::SetNonblock(handle, false)?
+
+	if (sotype == sys::SOCK_DGRAM || sotype == sys::SOCK_RAW) && family != sys::AF_UNIX {
+		// Allow broadcast.
+		_true := i32(1)
+		sys::Setsockopt(handle, sys::SOL_SOCKET, sys::SO_BROADCAST, uintptr(&_true), 4)?
+	}
 }
 
 fn setSocketTimeout(handle: poll::NetHandle, scope: int, timeout: time::Duration)! {
