@@ -1108,8 +1108,67 @@ impl exprCoder {
 		}
 	}
 
-	fn pureFuncCall(mut &self, mut m: &sema::FuncCallExpr) {
+	// Writes the receiver argument of the method call m.
+	// Writes the argument separator too, if m has arguments.
+	fn receiver(mut &self, mut m: &sema::FuncCallExpr, wrapped: bool) {
 		nilptr := self.oc.Flags&F_DISABLE_NILPTR != 0
+		match type m.Expr {
+		| &sema::StructSubIdentExpr:
+			mut ssie := m.Expr.(&sema::StructSubIdentExpr)
+			match {
+			| m.Func.Decl.Params[0].IsSmartptr():
+				// Ignore dereferencing, use data directly to call method.
+				_ = self.writeReceiver(ssie.Expr.Model)
+			|:
+				match type ssie.Expr.Type.Kind {
+				| &sema::Sptr:
+					// Ignore dereferencing, use data directly to call [ptr] method.
+					safe := self.writeReceiver(ssie.Expr.Model)
+					if safe && !nilptr {
+						self.oc.write(".must_ok(\"")
+						self.oc.locInfo(m.Token)
+						self.oc.write("\").alloc")
+					}
+				|:
+					match type ssie.Expr.Type.Kind {
+					| &sema::StructIns:
+						match type ssie.Expr.Model {
+						| &sema::Var:
+							v := ssie.Expr.Model.(&sema::Var)
+							if v.AST.Flags&ast::F_REFERENCE != 0 {
+								break
+							}
+							fall
+						|:
+							// Add address taking operation for non-pointers.
+							self.oc.write("&")
+						}
+					}
+					if wrapped {
+						self.oc.write("_wrap_copy")
+					} else if ssie.Expr.Type.Ptr() == nil {
+						self.model(ssie.Expr.Model)
+					} else {
+						// Ignore dereferencing, use data directly to call method.
+						self.writeReceiver(ssie.Expr.Model)
+					}
+				}
+			}
+			if len(m.Args) > 0 {
+				self.oc.write(", ")
+			}
+		| &sema::TraitSubIdentExpr:
+			self.possibleRefExpr(m.Expr.(&sema::TraitSubIdentExpr).Expr)
+			self.oc.write(".data")
+			if len(m.Args) > 0 {
+				self.oc.write(", ")
+			}
+		|:
+			// no-op
+		}
+	}
+
+	fn pureFuncCall(mut &self, mut m: &sema::FuncCallExpr) {
 		wrapped := self.isWrapped(m)
 		self.modelForCall(m.Expr)
 		if !m.Func.IsBuiltin() {
@@ -1139,61 +1198,8 @@ impl exprCoder {
 				self.oc.write(", ")
 			}
 		}
-		if !m.Func.IsBuiltin() && len(m.Func.Decl.Params) > 0 && m.Func.Decl.Params[0].IsSelf() {
-			match type m.Expr {
-			| &sema::StructSubIdentExpr:
-				mut ssie := m.Expr.(&sema::StructSubIdentExpr)
-				match {
-				| m.Func.Decl.Params[0].IsSmartptr():
-					// Ignore dereferencing, use data directly to call method.
-					_ = self.writeReceiver(ssie.Expr.Model)
-				|:
-					match type ssie.Expr.Type.Kind {
-					| &sema::Sptr:
-						// Ignore dereferencing, use data directly to call [ptr] method.
-						safe := self.writeReceiver(ssie.Expr.Model)
-						if safe && !nilptr {
-							self.oc.write(".must_ok(\"")
-							self.oc.locInfo(m.Token)
-							self.oc.write("\").alloc")
-						}
-					|:
-						match type ssie.Expr.Type.Kind {
-						| &sema::StructIns:
-							match type ssie.Expr.Model {
-							| &sema::Var:
-								v := ssie.Expr.Model.(&sema::Var)
-								if v.AST.Flags&ast::F_REFERENCE != 0 {
-									break
-								}
-								fall
-							|:
-								// Add address taking operation for non-pointers.
-								self.oc.write("&")
-							}
-						}
-						if wrapped {
-							self.oc.write("_wrap_copy")
-						} else if ssie.Expr.Type.Ptr() == nil {
-							self.model(ssie.Expr.Model)
-						} else {
-							// Ignore dereferencing, use data directly to call method.
-							self.writeReceiver(ssie.Expr.Model)
-						}
-					}
-				}
-				if len(m.Args) > 0 {
-					self.oc.write(", ")
-				}
-			| &sema::TraitSubIdentExpr:
-				self.possibleRefExpr(m.Expr.(&sema::TraitSubIdentExpr).Expr)
-				self.oc.write(".data")
-				if len(m.Args) > 0 {
-					self.oc.write(", ")
-				}
-			|:
-				// no-op
-			}
+		if hasReceiver(m) {
+			self.receiver(m, wrapped)
 		}
 		self.args(m)
 		self.oc.write(")")
@@ -1233,10 +1239,13 @@ impl exprCoder {
 		self.modelForCall(m.Expr)
 
 		// setup argument data
-		for j in m.Func.Params {
+		if hasReceiver(m) {
 			self.oc.write(", ")
-			self.possibleRefExpr(m.Args[j])
+			self.receiver(m, false)
+		} else if len(m.Args) > 0 {
+			self.oc.write(", ")
 		}
+		self.args(m)
 		self.oc.write(");\n")
 		self.oc.indent()
 
@@ -2879,4 +2888,9 @@ fn isFuncUsedAsAnonInCall(m: &sema::FuncCallExpr): bool {
 		return ok
 	}
 	return false
+}
+
+// Reports whether m is a call of a method with a receiver parameter.
+fn hasReceiver(m: &sema::FuncCallExpr): bool {
+	return !m.Func.IsBuiltin() && len(m.Func.Decl.Params) > 0 && m.Func.Decl.Params[0].IsSelf()
 }

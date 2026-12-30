@@ -201,8 +201,17 @@ impl ObjectCoder {
 	}
 
 	fn pushCoSpawn(mut &self, mut f: &sema::FuncIns): int {
+		// Wrappers of methods with a receiver store a plain function pointer,
+		// they are shared only between calls of the same method instance.
+		method := len(f.Decl.Params) > 0 && f.Decl.Params[0].IsSelf()
 	Lookup:
 		for i, sf in self.coSpawnMap {
+			if method || len(sf.Decl.Params) > 0 && sf.Decl.Params[0].IsSelf() {
+				if sf == f {
+					return i
+				}
+				continue
+			}
 			if len(sf.Params) == len(f.Params) {
 				for j, sp in sf.Params {
 					if !sp.Type.Equal(f.Params[j].Type) {
@@ -222,21 +231,29 @@ impl ObjectCoder {
 
 		// setup func data
 		self.coSpawnObj.WriteByte(indentKind)!
-		self.tc.func(&self.coSpawnObj, f)
-		self.coSpawnObj.WriteByte(' ')!
-		self.coSpawnObj.WriteString(coSpawnArgDataFunc)!
-		self.coSpawnObj.WriteByte(';')!
+		if method {
+			// The function type [__jule_Fn] cannot hold a method with a receiver.
+			self.tc.funcInsResult(&self.coSpawnObj, f)
+			self.coSpawnObj.WriteString(" (*" + coSpawnArgDataFunc + ")(")!
+			for (j, mut p) in f.Params {
+				if j > 0 {
+					self.coSpawnObj.WriteString(", ")!
+				}
+				self.coSpawnParamType(f, p)
+			}
+			self.coSpawnObj.WriteString(");")!
+		} else {
+			self.tc.func(&self.coSpawnObj, f)
+			self.coSpawnObj.WriteByte(' ')!
+			self.coSpawnObj.WriteString(coSpawnArgDataFunc)!
+			self.coSpawnObj.WriteByte(';')!
+		}
 		self.coSpawnObj.WriteByte('\n')!
 
 		// setup argument data
 		for (j, mut p) in f.Params {
 			self.coSpawnObj.WriteByte(indentKind)!
-			// If parameter is variadic, we handle it as slice.
-			if p.Decl.AST.Flags&ast::F_VARIADIC != 0 {
-				self.tc.asSlice(&self.coSpawnObj, p.Type)
-			} else {
-				self.tc.kind(&self.coSpawnObj, p.Type)
-			}
+			self.coSpawnParamType(f, p)
 			self.coSpawnObj.WriteByte(' ')!
 			self.coSpawnObj.WriteString(coSpawnArgDataParam)!
 			self.coSpawnObj.WriteString(conv::Itoa(j))!
@@ -329,6 +346,20 @@ impl ObjectCoder {
 		self.coSpawnObj.WriteString("}\n")!
 
 		return i
+	}
+
+	// Writes the type of the spawn call argument for the parameter p.
+	fn coSpawnParamType(mut &self, mut f: &sema::FuncIns, mut p: &sema::ParamIns) {
+		if p.Decl.IsSelf() {
+			_, isTrait := f.Decl.Owner.(&sema::Trait)
+			if isTrait {
+				// Trait methods receive the data pointer of the trait.
+				self.coSpawnObj.WriteString("__jule_Ptr<" + typeUintptr + ">")!
+				return
+			}
+		}
+		// If parameter is variadic, we handle it as slice.
+		self.tc.paramIns(&self.coSpawnObj, p)
 	}
 
 	fn pushDealloc(mut &self, mut t: &sema::Type): int {
