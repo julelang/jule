@@ -43,14 +43,13 @@ impl exprCoder {
 		}
 	}
 
-	fn string(mut &self, c: &constant::Const) {
-		content := c.ReadString()
-		if len(content) == 0 { // Empty.
+	fn string(mut &self, s: string) {
+		if len(s) == 0 { // Empty.
 			self.oc.write(typeString + "()")
 			return
 		}
-		len := conv::FormatInt(i64(len(content)), 10)
-		stringLit(&self.oc.Buf, content, len)
+		len := conv::FormatInt(i64(len(s)), 10)
+		stringLit(&self.oc.Buf, s, len)
 	}
 
 	fn boolean(mut &self, b: bool) {
@@ -134,7 +133,7 @@ impl exprCoder {
 	fn constant(mut &self, mut c: &constant::Const) {
 		match {
 		| c.IsString():
-			self.string(c)
+			self.string(c.ReadString())
 		| c.IsBool():
 			self.boolean(c.ReadBool())
 		| c.IsF64():
@@ -1787,21 +1786,31 @@ impl exprCoder {
 	fn printCall(mut &self, mut m: &sema::BuiltinPrintCallExpr) {
 		self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Zprint)
 		self.oc.write("(")
-		mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
-		self.oc.ic.funcIns(&self.oc.Buf, f)
-		self.oc.write("(")
-		self.possibleRefExpr(m.Expr.Model)
-		self.oc.write("))")
+		if m.Expr.IsNil() {
+			self.string("<nil>")
+		} else {
+			mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
+			self.oc.ic.funcIns(&self.oc.Buf, f)
+			self.oc.write("(")
+			self.possibleRefExpr(m.Expr.Model)
+			self.oc.write(")")
+		}
+		self.oc.write(")")
 	}
 
 	fn printlnCall(mut &self, mut m: &sema::BuiltinPrintlnCallExpr) {
 		self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Zprintln)
 		self.oc.write("(")
-		mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
-		self.oc.ic.funcIns(&self.oc.Buf, f)
-		self.oc.write("(")
-		self.possibleRefExpr(m.Expr.Model)
-		self.oc.write("))")
+		if m.Expr.IsNil() {
+			self.string("<nil>")
+		} else {
+			mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
+			self.oc.ic.funcIns(&self.oc.Buf, f)
+			self.oc.write("(")
+			self.possibleRefExpr(m.Expr.Model)
+			self.oc.write(")")
+		}
+		self.oc.write(")")
 	}
 
 	fn panicCall(mut &self, mut m: &sema::BuiltinPanicCallExpr) {
