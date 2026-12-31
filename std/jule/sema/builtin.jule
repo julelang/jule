@@ -218,17 +218,7 @@ fn findPackageBuiltinDef(linkPath: string, name: string): any {
 	}
 }
 
-fn builtinCallerPrint(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
-	if len(fc.Args) < 1 {
-		e.pushErr(fc.Token, "missing argument in call to `print` or `println`")
-		e.pushSuggestion("call like; print(value)")
-		return nil
-	}
-	if len(fc.Args) > 1 {
-		e.pushErr(fc.Token, "too many arguments in call to `print`")
-		e.pushSuggestion("call like; print(value)")
-	}
-
+fn builtin_print(mut e: &eval, mut fc: &ast::CallExpr): &Value {
 	mut arg := fc.Args[0]
 	mut expr := e.evalExpr(arg, evalDefault|evalPhysicalMem|evalUnwrapUntyped)
 	if expr == nil {
@@ -256,8 +246,31 @@ fn builtinCallerPrint(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
 	return v
 }
 
-fn builtinCallerPrintln(mut e: &eval, mut fc: &ast::CallExpr, mut v: &Value): &Value {
-	v = builtinCallerPrint(e, fc, v)
+fn builtinCallerPrint(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
+	if len(fc.Args) < 1 {
+		e.pushErr(fc.Token, "missing argument in call to `print`")
+		e.pushSuggestion("call like; print(value)")
+		return nil
+	}
+	if len(fc.Args) > 1 {
+		e.pushErr(fc.Token, "too many arguments in call to `print`")
+		e.pushSuggestion("call like; print(value)")
+	}
+	return builtin_print(e, fc)
+}
+
+fn builtinCallerPrintln(mut e: &eval, mut fc: &ast::CallExpr, _: &Value): &Value {
+	if len(fc.Args) < 1 {
+		e.pushErr(fc.Token, "missing argument in call to `println`")
+		e.pushSuggestion("call like; println(value)")
+		return nil
+	}
+	if len(fc.Args) > 1 {
+		e.pushErr(fc.Token, "too many arguments in call to `println`")
+		e.pushSuggestion("call like; println(value)")
+	}
+
+	mut v := builtin_print(e, fc)
 	if v == nil {
 		return nil
 	}
