@@ -2367,7 +2367,14 @@ impl eval {
 		}
 
 		if model.IsSpawn {
-			model.Func.Flags |= F_AS_ANON | F_CALLED_SPAWN
+			model.Func.Flags |= F_CALLED_SPAWN
+			// Methods with a receiver are not used as anonymous functions.
+			// The spawn wrapper calls them directly with the receiver,
+			// and they must keep their signature for ordinary calls.
+			params := model.Func.Decl.Params
+			if len(params) == 0 || !params[0].IsSelf() {
+				model.Func.Flags |= F_AS_ANON
+			}
 			self.checkFuncOfSpawnCall(model.Func, fc.Token)
 		}
 	}

@@ -640,10 +640,11 @@ impl scopeChecker {
 		// Variable v is a scope variable and scope variables will not collect
 		// references for themselves. So, if any reference exist for v,
 		// push the references to scope owner's referencer.
-		if v.AST.Flags&ast::F_CONST != 0 {
-			mut refers := self.getOwnerRefers()
-			v.Refers = refers
-		}
+		//
+		// This is necessary for all variables, not only for constants; implicit
+		// casting of the initializer value may require runtime function instances.
+		// See issue #310.
+		v.Refers = self.getOwnerRefers()
 		defer { v.Refers = nil }
 
 		self.s.evalVarValue(v, self)
@@ -1156,6 +1157,10 @@ impl scopeChecker {
 	}
 
 	fn pushGoto(mut &self, mut gt: &ast::Goto) {
+		if self.isDeferred() {
+			self.s.pushErr(gt.Token, "`goto` statement cannot be used in deferred scopes")
+			return
+		}
 		mut st := &Goto{
 			Token: gt.Label,
 			Name:  gt.Label.Kind,
@@ -1322,6 +1327,11 @@ impl scopeChecker {
 		solver.l, solver.r = l, r
 		_ = solver.evalOp()
 		a.Op.ID = id
+
+		// The solver may convert an untyped constant to the type of the left operand,
+		// such as `u /= 1e8` for unsigned u. Use the final type for the right operand,
+		// otherwise code generation treats it as a floating-point value.
+		rm.Type = r.Type
 	}
 
 	fn processEndPartOfMultiAssign(mut &self, mut stmt: &MultiAssign, mut a: &ast::Assign,

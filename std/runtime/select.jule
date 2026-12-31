@@ -143,6 +143,29 @@ unsafe fn unlockchans(mut chans: *&uintptr, mut nchan: int) {
 	}
 }
 
+// Removes parkers of a select statement from wait queues of all channels.
+// Only the queue of the notifier channel drops its parker. Parkers left in
+// other queues would be kept alive as long as their channels live.
+// Channels must be locked. The index of a parker is the index of its case.
+#disable nilptr
+unsafe fn removeparkers(mut cases: *scase, mut parkers: []&chanlist, nrecv: int) {
+	for i, parker in parkers {
+		mut case := cases + i
+
+		// Skip if channel is nil.
+		if *case.ch == nil {
+			continue
+		}
+
+		mut ch := unpackchan(case.ch)
+		if i < nrecv {
+			(*ch).recvq.remove(parker)
+		} else {
+			(*ch).sendq.remove(parker)
+		}
+	}
+}
+
 // Implementation of the select statements.
 // Type-independent, single generic implementation for all select statements.
 //
@@ -296,6 +319,9 @@ unsafe fn runselect(
 		// Look for the selected channel.
 		for i, parker in parkers {
 			if !isSpuriousWake(&(*parker)) {
+				lockchans(chans, nchan)
+				removeparkers(cases, parkers, nrecv)
+				unlockchans(chans, nchan)
 				return i // Return position of the handled channel.
 			}
 		}
@@ -335,6 +361,9 @@ unsafe fn runselect(
 				sys::Addrcall(case.trySend, (*unsafe)(uintptr(*case.ch)), &ok, (*unsafe)(case.data))
 			}
 			if ok {
+				lockchans(chans, nchan)
+				removeparkers(cases, parkers, nrecv)
+				unlockchans(chans, nchan)
 				return offset
 			}
 		}
@@ -366,6 +395,7 @@ unsafe fn runselect(
 				sys::Addrcall(case.trySendImmediate, (*unsafe)(uintptr(*case.ch)), &ok, (*unsafe)(case.data))
 			}
 			if ok {
+				removeparkers(cases, parkers, nrecv)
 				unlockchans(chans, nchan)
 				return offset
 			}

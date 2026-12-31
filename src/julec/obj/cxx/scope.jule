@@ -734,9 +734,13 @@ impl scopeCoder {
 		self.oc.ic.funcIns(&self.oc.Buf, f)
 		self.oc.write("((")
 		self.oc.ec.possibleRefExpr(iem.Expr.Model)
-		self.oc.write(").must_ok(\"")
-		self.oc.locInfo(iem.Token)
-		self.oc.write("\").alloc, ")
+		if self.oc.Flags&F_DISABLE_NILPTR != 0 {
+			self.oc.write(").alloc, ")
+		} else {
+			self.oc.write(").must_ok(\"")
+			self.oc.locInfo(iem.Token)
+			self.oc.write("\").alloc, ")
+		}
 		self.oc.ec.possibleRefExpr(iem.Index.Model)
 		self.oc.write("))")
 		return
@@ -1402,11 +1406,8 @@ impl scopeCoder {
 				mut matchExpr := cst::Expr(matchExprS)
 				l.Model = unsafe { *(*sema::Expr)(&matchExpr) }
 			} else {
-				if opt::Copy && isCopyOptimizable(m.Expr, false) {
-					self.oc.write("auto &_match_expr{ ")
-				} else {
-					self.oc.write("auto _match_expr{ ")
-				}
+				self.oc.tc.kind(&self.oc.Buf, m.Expr.Type)
+				self.oc.write(" _match_expr{ ")
 				mut matchExpr := cst::Expr(matchExpr)
 				l.Model = unsafe { *(*sema::Expr)(&matchExpr) }
 				self.oc.ec.possibleRefExpr(m.Expr.Model)
@@ -2562,13 +2563,18 @@ impl scopeCoder {
 		defer { self.oc.Flags = flags }
 
 		// Update modes according to function.
-		disable := obj::FindDirective(f.Decl.AST.Directives, directive::Disable)
-		if disable == nil {
-			self.oc.Flags &= ^F_DISABLE
+		// The --disable-safety option overrides the directives.
+		if !env::Safety {
+			self.oc.Flags |= F_DISABLE
 		} else {
-			self.oc.Flags = obj::HasDirectiveArg(disable, "boundary", self.oc.Flags, F_DISABLE_BOUNDARY)
-			self.oc.Flags = obj::HasDirectiveArg(disable, "nilptr", self.oc.Flags, F_DISABLE_NILPTR)
-			self.oc.Flags = obj::HasDirectiveArg(disable, "shift", self.oc.Flags, F_DISABLE_SHIFT)
+			disable := obj::FindDirective(f.Decl.AST.Directives, directive::Disable)
+			if disable == nil {
+				self.oc.Flags &= ^F_DISABLE
+			} else {
+				self.oc.Flags = obj::HasDirectiveArg(disable, "boundary", self.oc.Flags, F_DISABLE_BOUNDARY)
+				self.oc.Flags = obj::HasDirectiveArg(disable, "nilptr", self.oc.Flags, F_DISABLE_NILPTR)
+				self.oc.Flags = obj::HasDirectiveArg(disable, "shift", self.oc.Flags, F_DISABLE_SHIFT)
+			}
 		}
 
 		self.oc.write("{\n")

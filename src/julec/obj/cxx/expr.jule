@@ -43,14 +43,13 @@ impl exprCoder {
 		}
 	}
 
-	fn string(mut &self, c: &constant::Const) {
-		content := c.ReadString()
-		if len(content) == 0 { // Empty.
+	fn string(mut &self, s: string) {
+		if len(s) == 0 { // Empty.
 			self.oc.write(typeString + "()")
 			return
 		}
-		len := conv::FormatInt(i64(len(content)), 10)
-		stringLit(&self.oc.Buf, content, len)
+		len := conv::FormatInt(i64(len(s)), 10)
+		stringLit(&self.oc.Buf, s, len)
 	}
 
 	fn boolean(mut &self, b: bool) {
@@ -134,7 +133,7 @@ impl exprCoder {
 	fn constant(mut &self, mut c: &constant::Const) {
 		match {
 		| c.IsString():
-			self.string(c)
+			self.string(c.ReadString())
 		| c.IsBool():
 			self.boolean(c.ReadBool())
 		| c.IsF64():
@@ -323,7 +322,10 @@ impl exprCoder {
 		}
 		self.oc.ic.structureIns(buf, s)
 		buf.WriteString(structDefaultEqMethodSuffix)!
-		buf.WriteString("(&")!
+		// Pass operands by value. Operands may be temporaries,
+		// taking their address is not allowed by the C++ standard.
+		// See issue #318.
+		buf.WriteByte('(')!
 		buf.WriteString(l)!
 		buf.WriteString(", ")!
 		buf.WriteString(r)!
@@ -1108,8 +1110,67 @@ impl exprCoder {
 		}
 	}
 
-	fn pureFuncCall(mut &self, mut m: &sema::FuncCallExpr) {
+	// Writes the receiver argument of the method call m.
+	// Writes the argument separator too, if m has arguments.
+	fn receiver(mut &self, mut m: &sema::FuncCallExpr, wrapped: bool) {
 		nilptr := self.oc.Flags&F_DISABLE_NILPTR != 0
+		match type m.Expr {
+		| &sema::StructSubIdentExpr:
+			mut ssie := m.Expr.(&sema::StructSubIdentExpr)
+			match {
+			| m.Func.Decl.Params[0].IsSmartptr():
+				// Ignore dereferencing, use data directly to call method.
+				_ = self.writeReceiver(ssie.Expr.Model)
+			|:
+				match type ssie.Expr.Type.Kind {
+				| &sema::Sptr:
+					// Ignore dereferencing, use data directly to call [ptr] method.
+					safe := self.writeReceiver(ssie.Expr.Model)
+					if safe && !nilptr {
+						self.oc.write(".must_ok(\"")
+						self.oc.locInfo(m.Token)
+						self.oc.write("\").alloc")
+					}
+				|:
+					match type ssie.Expr.Type.Kind {
+					| &sema::StructIns:
+						match type ssie.Expr.Model {
+						| &sema::Var:
+							v := ssie.Expr.Model.(&sema::Var)
+							if v.AST.Flags&ast::F_REFERENCE != 0 {
+								break
+							}
+							fall
+						|:
+							// Add address taking operation for non-pointers.
+							self.oc.write("&")
+						}
+					}
+					if wrapped {
+						self.oc.write("_wrap_copy")
+					} else if ssie.Expr.Type.Ptr() == nil {
+						self.model(ssie.Expr.Model)
+					} else {
+						// Ignore dereferencing, use data directly to call method.
+						self.writeReceiver(ssie.Expr.Model)
+					}
+				}
+			}
+			if len(m.Args) > 0 {
+				self.oc.write(", ")
+			}
+		| &sema::TraitSubIdentExpr:
+			self.possibleRefExpr(m.Expr.(&sema::TraitSubIdentExpr).Expr)
+			self.oc.write(".data")
+			if len(m.Args) > 0 {
+				self.oc.write(", ")
+			}
+		|:
+			// no-op
+		}
+	}
+
+	fn pureFuncCall(mut &self, mut m: &sema::FuncCallExpr) {
 		wrapped := self.isWrapped(m)
 		self.modelForCall(m.Expr)
 		if !m.Func.IsBuiltin() {
@@ -1129,7 +1190,7 @@ impl exprCoder {
 		self.pushCallInf(m)
 		if m.Func.Flags&sema::F_AS_ANON != 0 &&
 			m.Func.Flags&sema::F_ANON == 0 &&
-			m.Expr == m.Func {
+			isFuncUsedAsAnonInCall(m) {
 			// Function used as anonymous.
 			// So pass nullptr to ctx parameter.
 			// Do not pass nullptr if function is anonymous,
@@ -1139,61 +1200,8 @@ impl exprCoder {
 				self.oc.write(", ")
 			}
 		}
-		if !m.Func.IsBuiltin() && len(m.Func.Decl.Params) > 0 && m.Func.Decl.Params[0].IsSelf() {
-			match type m.Expr {
-			| &sema::StructSubIdentExpr:
-				mut ssie := m.Expr.(&sema::StructSubIdentExpr)
-				match {
-				| m.Func.Decl.Params[0].IsSmartptr():
-					// Ignore dereferencing, use data directly to call method.
-					_ = self.writeReceiver(ssie.Expr.Model)
-				|:
-					match type ssie.Expr.Type.Kind {
-					| &sema::Sptr:
-						// Ignore dereferencing, use data directly to call [ptr] method.
-						safe := self.writeReceiver(ssie.Expr.Model)
-						if safe && !nilptr {
-							self.oc.write(".must_ok(\"")
-							self.oc.locInfo(m.Token)
-							self.oc.write("\").alloc")
-						}
-					|:
-						match type ssie.Expr.Type.Kind {
-						| &sema::StructIns:
-							match type ssie.Expr.Model {
-							| &sema::Var:
-								v := ssie.Expr.Model.(&sema::Var)
-								if v.AST.Flags&ast::F_REFERENCE != 0 {
-									break
-								}
-								fall
-							|:
-								// Add address taking operation for non-pointers.
-								self.oc.write("&")
-							}
-						}
-						if wrapped {
-							self.oc.write("_wrap_copy")
-						} else if ssie.Expr.Type.Ptr() == nil {
-							self.model(ssie.Expr.Model)
-						} else {
-							// Ignore dereferencing, use data directly to call method.
-							self.writeReceiver(ssie.Expr.Model)
-						}
-					}
-				}
-				if len(m.Args) > 0 {
-					self.oc.write(", ")
-				}
-			| &sema::TraitSubIdentExpr:
-				self.possibleRefExpr(m.Expr.(&sema::TraitSubIdentExpr).Expr)
-				self.oc.write(".data")
-				if len(m.Args) > 0 {
-					self.oc.write(", ")
-				}
-			|:
-				// no-op
-			}
+		if hasReceiver(m) {
+			self.receiver(m, wrapped)
 		}
 		self.args(m)
 		self.oc.write(")")
@@ -1233,10 +1241,13 @@ impl exprCoder {
 		self.modelForCall(m.Expr)
 
 		// setup argument data
-		for j in m.Func.Params {
+		if hasReceiver(m) {
 			self.oc.write(", ")
-			self.possibleRefExpr(m.Args[j])
+			self.receiver(m, false)
+		} else if len(m.Args) > 0 {
+			self.oc.write(", ")
 		}
+		self.args(m)
 		self.oc.write(");\n")
 		self.oc.indent()
 
@@ -1446,6 +1457,16 @@ impl exprCoder {
 			return true
 		| meta::Program.Intrinsic.Unreachable:
 			self.oc.write("__jule_unreachable()")
+			return true
+		| meta::Program.Intrinsic.Likely:
+			// Improper use of Likely.
+			// Handle expression in ordinary way.
+			self.possibleRefExpr(m.Args[0])
+			return true
+		| meta::Program.Intrinsic.Unlikely:
+			// Improper use of Unlikely.
+			// Handle expression in ordinary way.
+			self.possibleRefExpr(m.Args[0])
 			return true
 		|:
 			return false
@@ -1663,9 +1684,13 @@ impl exprCoder {
 		self.oc.write("MptrData")
 		self.oc.write("*)(")
 		self.possibleRefExpr(m.Expr)
-		self.oc.write(".must_ok(\"")
-		self.oc.locInfo(m.Token)
-		self.oc.write("\").type))->")
+		if self.oc.Flags&F_DISABLE_NILPTR != 0 {
+			self.oc.write(".type))->")
+		} else {
+			self.oc.write(".must_ok(\"")
+			self.oc.locInfo(m.Token)
+			self.oc.write("\").type))->")
+		}
 		self.oc.ic.func(&self.oc.Buf, m.Method)
 	}
 
@@ -1765,21 +1790,31 @@ impl exprCoder {
 	fn printCall(mut &self, mut m: &sema::BuiltinPrintCallExpr) {
 		self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Zprint)
 		self.oc.write("(")
-		mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
-		self.oc.ic.funcIns(&self.oc.Buf, f)
-		self.oc.write("(")
-		self.possibleRefExpr(m.Expr.Model)
-		self.oc.write("))")
+		if m.Expr.IsNil() {
+			self.string("<nil>")
+		} else {
+			mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
+			self.oc.ic.funcIns(&self.oc.Buf, f)
+			self.oc.write("(")
+			self.possibleRefExpr(m.Expr.Model)
+			self.oc.write(")")
+		}
+		self.oc.write(")")
 	}
 
 	fn printlnCall(mut &self, mut m: &sema::BuiltinPrintlnCallExpr) {
 		self.oc.ic.funcIns(&self.oc.Buf, meta::Program.Runtime.Zprintln)
 		self.oc.write("(")
-		mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
-		self.oc.ic.funcIns(&self.oc.Buf, f)
-		self.oc.write("(")
-		self.possibleRefExpr(m.Expr.Model)
-		self.oc.write("))")
+		if m.Expr.IsNil() {
+			self.string("<nil>")
+		} else {
+			mut f := obj::FindFuncGenericInstance(meta::Program.Runtime.ToString, m.Expr.Type)
+			self.oc.ic.funcIns(&self.oc.Buf, f)
+			self.oc.write("(")
+			self.possibleRefExpr(m.Expr.Model)
+			self.oc.write(")")
+		}
+		self.oc.write(")")
 	}
 
 	fn panicCall(mut &self, mut m: &sema::BuiltinPanicCallExpr) {
@@ -2127,9 +2162,13 @@ impl exprCoder {
 		self.oc.ic.funcIns(&self.oc.Buf, f)
 		self.oc.write("(")
 		self.possibleRefExpr(m.Chan.Model)
-		self.oc.write(".must_ok(\"")
-		self.oc.locInfo(m.Token)
-		self.oc.write("\").alloc)")
+		if self.oc.Flags&F_DISABLE_NILPTR != 0 {
+			self.oc.write(".alloc)")
+		} else {
+			self.oc.write(".must_ok(\"")
+			self.oc.locInfo(m.Token)
+			self.oc.write("\").alloc)")
+		}
 	}
 
 	fn futureCall(mut &self, mut m: &sema::BuiltinFutureCallExpr) {
@@ -2702,17 +2741,7 @@ fn cstrLit(mut &s: *strings::Builder, ctx: string) {
 	s.WriteByte('"')!
 }
 
-fn ftoa(mut &s: *strings::Builder, f: f64, bitsize: int) {
-	if bitsize != 32 {
-		if f == f64(i64(f)) {
-			itoa(s, i64(f))
-			return
-		}
-		if f == f64(u64(f)) {
-			utoa(s, u64(f))
-			return
-		}
-	}
+fn ftoa(mut &s: *strings::Builder, mut f: f64, bitsize: int) {
 	m := conv::FormatFloat(f, 'f', -1, bitsize)
 	s.WriteString(m)!
 	if !strings::Contains(m, ".") {
@@ -2858,4 +2887,20 @@ fn isFallibleResult(mut m: cst::Expr): (fc: &sema::FuncCallExpr) {
 		fc = nil
 	}
 	return
+}
+
+fn isFuncUsedAsAnonInCall(m: &sema::FuncCallExpr): bool {
+	if m.Expr == m.Func {
+		return true
+	}
+	if m.Func.Decl != nil && m.Func.Decl.AST.Flags&ast::F_STATIC != 0 {
+		_, ok := m.Expr.(&sema::StructStaticIdentExpr)
+		return ok
+	}
+	return false
+}
+
+// Reports whether m is a call of a method with a receiver parameter.
+fn hasReceiver(m: &sema::FuncCallExpr): bool {
+	return !m.Func.IsBuiltin() && len(m.Func.Decl.Params) > 0 && m.Func.Decl.Params[0].IsSelf()
 }

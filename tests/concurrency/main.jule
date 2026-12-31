@@ -5,6 +5,7 @@
 use "std/runtime"
 use "std/sync"
 use "std/sync/atomic"
+use "std/time"
 
 let mut n = atomic::Int(0)
 
@@ -13,7 +14,7 @@ fn addToN(mut wg: &sync::WaitGroup) {
 	wg.Done()
 }
 
-fn main() {
+fn generalTest() {
 	mut wg := sync::WaitGroup.New()
 	const Total = 1_000_000
 	mut j := 0
@@ -22,5 +23,27 @@ fn main() {
 		runtime::Task(fn|| addToN(wg))
 	}
 	wg.Wait()
-	println(n.Load(atomic::Relaxed))
+	if n.Load(atomic::Relaxed) != 1_000_000 {
+		panic("unexpected result")
+	}
+}
+
+struct S {
+	x: int
+}
+
+impl S {
+	fn foo(&self, a: int) {
+		_ = self.x + a
+	}
+}
+
+fn testIssue316() {
+	p := new(S, S{40})
+	spawn p.foo(2)
+}
+
+fn main() {
+	generalTest()
+	testIssue316()
 }

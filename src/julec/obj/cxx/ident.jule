@@ -21,6 +21,20 @@ const initCallerIdent = "__jule_call_initializers"
 
 const identSelf = "_self_"
 
+// Prefix of encoded identifiers. See identCoder.writeIdentTo.
+const identEscapeMarker = "ju8"
+
+// Reports whether s consists of ASCII characters only.
+fn isASCII(s: string): bool {
+	mut i := 0
+	for i < len(s); i++ {
+		if s[i] >= utf8::RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 struct identCoder {
 	mut oc: &ObjectCoder
 }
@@ -33,30 +47,32 @@ impl identCoder {
 		}
 	}
 
-	// Write identifiers to buf. If identifier contains unicode runes,
-	// handle as ASCII characters. Some backend compilers are not supports
-	// unicode identifiers and causes compile errors.
+	// Writes the C++ form of the identifier to buf, using only characters of the
+	// basic character set. Some backend compilers do not support unicode identifiers.
+	//
+	// The encoding is injective, different identifiers never have the same output:
+	//   - An ASCII identifier without the [identEscapeMarker] prefix is written as is.
+	//   - Any other identifier is written as [identEscapeMarker] followed by its runes.
+	//     ASCII letters and digits are written as is, every other rune is written
+	//     as '_', its hexadecimal value and the terminator 'z', which is not a
+	//     hexadecimal digit. So the output can be decoded unambiguously.
+	// The two forms are disjoint because only the second one has the marker prefix.
+	// The encoding does not introduce "__", which is reserved in C++.
 	#disable boundary nilptr
 	fn writeIdentTo(*self, mut &buf: *strings::Builder, name: string) {
-		mut i := 0
-		for i < len(name); i++ {
-			if name[i] >= utf8::RuneSelf {
-				// Identifier contains at least one unicode rune.
-				goto Unicode
-			}
+		if !strings::HasPrefix(name, identEscapeMarker) && isASCII(name) {
+			buf.WriteString(name)!
+			return
 		}
-		// identifier is ASCII, append directly.
-		buf.WriteString(name)!
-		return
-	Unicode:
+		buf.WriteString(identEscapeMarker)!
 		for _, r in name {
-			if r < utf8::RuneSelf { // ASCII
-				// Append directly to buf.
+			if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' {
 				buf.WriteByte(byte(r))!
 				continue
 			}
-			// Unicode, handle as ASCII.
+			buf.WriteByte('_')!
 			obj::WriteUint(buf, u64(r), 16)
+			buf.WriteByte('z')!
 		}
 	}
 
