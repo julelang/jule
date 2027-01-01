@@ -76,11 +76,13 @@ fn compileIR(compilePath: string, compiler: string, mut compilerArgs: []string) 
 	mut cmd := os::Cmd.New(compiler, compilerArgs...)
 	cmd.Stdout(os::Stdout())!
 	cmd.Stderr(os::Stderr())!
+	env::Start("backend")
 	cmd.Start() catch {
 		ansi::Print(ansi::Red, "back-end compiler could not used: "+fmt::Sprint(error))
 		julecThrow("")
 	}
 	status := cmd.Wait()!
+	env::Stop("backend")
 	if status != 0 {
 		errorMessage := "\n>>> your backend compiler (" + env::Compiler + `) reports problems
 >>> please check errors above
@@ -506,6 +508,7 @@ fn checkFlags(args: []string): []string {
 	fs.AddVar[bool](unsafe { (&bool)(&opt::Dynamic) }, "opt-dynamic", 0, "Dynamic type assertion elimination")
 	fs.AddVar[bool](unsafe { (&bool)(&opt::Len) }, "opt-len", 0, "Len optimizations")
 	fs.AddVar[bool](unsafe { (&bool)(&opt::StdStrings) }, "opt-std-strings", 0, "Special optimizations for the std/strings package")
+	fs.AddVar[bool](unsafe { (&bool)(&env::Timings) }, "timings", 0, "Print compilation timings")
 
 	mut content := fs.Parse(args) catch {
 		julecThrow(error.(string))
@@ -518,6 +521,9 @@ fn checkFlags(args: []string): []string {
 	checkOptFlag(opt)
 	checkTags()
 
+	// The option --timings must be activated after the flags parsing.
+	env::Enabled = env::Timings
+
 	return content
 }
 
@@ -528,7 +534,9 @@ fn setupSemaFlags(mut &flags: *int) {
 }
 
 fn buildIR(args: []string): &obj::IR {
+	env::Start("setup")
 	content := checkFlags(args)
+	env::Stop("setup")
 
 	mut semaFlags := sema::Default
 	setupSemaFlags(&semaFlags)
@@ -573,11 +581,14 @@ fn buildIR(args: []string): &obj::IR {
 
 fn codegenSingleUnit(mut ir: &obj::IR) {
 	// See compiler reference (1)
+	env::Start("order")
 	ir.Order()
+	env::Stop("order")
 
 	compilePath := getCompilePath()
 	compiler, mut compilerArgs := genCompileCmd(compilePath, ir)
 
+	env::Start("codegen")
 	mut oc := cxx::ObjectCoder.New(ir, cxx::F_DEFAULT, cxx::SerializationInfo{
 		Compiler:     compiler,
 		CompilerArgs: compilerArgs,
@@ -588,13 +599,16 @@ fn codegenSingleUnit(mut ir: &obj::IR) {
 	} else {
 		oc.Serialize()
 	}
+	env::Stop("codegen")
 
+	env::Start("write")
 	mut file := openOutput(compilePath)
 	file.Write(unsafe { oc.Buf.Buf() }) catch {
 		julecThrow("cannot write the generated code to the output file")
 		panic("unreachable")
 	}
 	file.Close()!
+	env::Stop("write")
 
 	if !env::Transpilation {
 		compileIR(compilePath, compiler, compilerArgs)
@@ -603,6 +617,18 @@ fn codegenSingleUnit(mut ir: &obj::IR) {
 
 // Process build command by "ARGS" global.
 fn build(mut args: []string) {
+	// Activate timing early so setup phase is measured too.
+	for _, arg in args {
+		if arg == "--timings" {
+			env::Enabled = true
+			break
+		}
+	}
+	if env::Enabled {
+		env::Begin()
+	}
+	defer { env::Report() }
+
 	args = args[1:] // Remove program path.
 	if args[0] == "test" {
 		env::Test = true
@@ -611,7 +637,9 @@ fn build(mut args: []string) {
 	mut ir := buildIR(args)
 
 	// Build program metadata by IR.
+	env::Start("metadata")
 	meta::Program = meta::Collect(ir)
+	env::Stop("metadata")
 
 	if !env::Test {
 		const Extern = false
@@ -622,7 +650,9 @@ fn build(mut args: []string) {
 		}
 	}
 
+	env::Start("optimize")
 	applyTargetIndependentOptimizations(ir)
+	env::Stop("optimize")
 
 	codegenSingleUnit(ir)
 }

@@ -65,8 +65,10 @@ impl IR {
 		// Setup importer.
 		ir.Importer = importer::New(buildCompileInfo())
 
+		env::Start("import")
 		const UpdateMod = true // Detect and use the root module for the main package if exist.
 		mut files, mut logs := ir.Importer.ImportPackage(path, UpdateMod)
+		env::Stop("import")
 		if len(logs) > 0 {
 			return nil, logs
 		}
@@ -84,7 +86,9 @@ impl IR {
 		mut firstFile := files[0]
 		pushRuntimeToAST(firstFile) // Must be the last import.
 
+		env::Start("sema")
 		mut pkg, logs := sema::AnalyzePackage(files, ir.Importer, flags)
+		env::Stop("sema")
 		if len(logs) > 0 {
 			return nil, logs
 		}

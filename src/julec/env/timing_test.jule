@@ -1,0 +1,52 @@
+// Copyright 2026 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/testing"
+use "std/time"
+
+#test
+fn testAddAggregatesByName(t: &testing::T) {
+	Enabled = true
+	defer {
+		Reset()
+		Enabled = false
+	}
+
+	Add("sema", time::Duration(10)*time::Millisecond)
+	Add("sema", time::Duration(5)*time::Millisecond)
+	Add("codegen", time::Duration(3)*time::Millisecond)
+
+	t.Assert(len(measures) == 2, "expected 2 measurements")
+	t.Assert(measures[0].duration == time::Duration(15)*time::Millisecond, "wrong sema duration")
+	t.Assert(measures[1].duration == time::Duration(3)*time::Millisecond, "wrong codegen duration")
+}
+
+#test
+fn testStartStopRecordsDuration(t: &testing::T) {
+	Enabled = true
+	defer {
+		Reset()
+		Enabled = false
+	}
+
+	Start("sema")
+	Stop("sema")
+
+	t.Assert(len(activeTimers) == 0, "active timer was not removed")
+	t.Assert(len(measures) == 1, "expected 1 measurement")
+	t.Assert(measures[0].name == "sema", "wrong measurement name")
+	t.Assert(measures[0].duration >= time::Duration(0), "negative duration")
+}
+
+#test
+fn testDisabledDoesNotRecord(t: &testing::T) {
+	Enabled = false
+	Reset()
+
+	Start("sema")
+	Stop("sema")
+
+	t.Assert(len(activeTimers) == 0, "disabled timing started a timer")
+	t.Assert(len(measures) == 0, "disabled timing recorded a measurement")
+}
