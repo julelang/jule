@@ -1,0 +1,212 @@
+// Copyright 2027 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+use "std/testing"
+
+// The order is defined by repeated passes over the unordered elements.
+// This is the straightforward implementation of it, to compare with.
+// The elements are their own identities, deps[n] lists what the element n depends to.
+// A negative dependency is not in the collection, so it is never ordered.
+fn orderByPasses(mut s: []&int, deps: [][]int) {
+	mut i := 0
+	for i < len(s) {
+		n := i
+		mut j := i
+		for j < len(s); j++ {
+			mut isReady := true
+			for _, d in deps[*s[j]] {
+				mut found := false
+				mut k := 0
+				for k < i; k++ {
+					if *s[k] == d {
+						found = true
+						break
+					}
+				}
+				if !found {
+					isReady = false
+					break
+				}
+			}
+			if isReady {
+				s[i], s[j] = s[j], s[i]
+				i++
+			}
+		}
+		if i == n {
+			i++
+		}
+	}
+}
+
+fn checkOrder(t: &testing::T, deps: [][]int, name: string) {
+	mut expected := make([]&int, len(deps))
+	mut got := make([]&int, len(deps))
+	mut pending := make([]int, len(deps))
+	mut dependents := make([][]int, len(deps))
+	for i in deps {
+		expected[i] = new(int, i)
+		got[i] = new(int, i)
+		for _, d in deps[i] {
+			pending[i]++
+			if d >= 0 {
+				dependents[d] = append(dependents[d], i)
+			}
+		}
+	}
+
+	orderByPasses(expected, deps)
+	SortByDependencies(got, pending, dependents)
+
+	for i in expected {
+		if *expected[i] != *got[i] {
+			t.Errorf("{}: element {} at position {}, expected {}", name, *got[i], i, *expected[i])
+			return
+		}
+	}
+}
+
+#test
+fn testOrderChains(t: &testing::T) {
+	checkOrder(t, nil, "empty")
+
+	mut forward := make([][]int, 100)
+	mut backward := make([][]int, 100)
+	mut cycle := make([][]int, 100)
+	for i in forward {
+		if i > 0 {
+			forward[i] = [i - 1]
+		}
+		if i+1 < len(backward) {
+			backward[i] = [i + 1]
+		}
+		cycle[i] = [(i + 1) % len(cycle)]
+	}
+	checkOrder(t, forward, "forward chain")
+	checkOrder(t, backward, "backward chain")
+	checkOrder(t, cycle, "cycle")
+}
+
+// Linear congruential generator, for reproducible graphs.
+struct Random {
+	state: u64
+}
+
+impl Random {
+	// Returns a number in [0, n).
+	fn next(mut *self, n: int): int {
+		self.state = self.state*6364136223846793005 + 1442695040888963407
+		return int((self.state >> 33) % u64(n))
+	}
+}
+
+// Random graphs, with cycles, self dependencies, repeated and missing dependencies.
+#test
+fn testOrderRandomGraphs(t: &testing::T) {
+	mut random := &Random{state: 1}
+
+	mut round := 0
+	for round < 20000; round++ {
+		n := random.next(24) + 1
+		maxDeps := random.next(4) + 1
+		// A rare missing or backward dependency keeps long chains orderable.
+		acyclic := round%2 == 0
+		mut deps := make([][]int, n)
+		// A random permutation, so the orderable graphs are not ordered already.
+		mut rank := make([]int, n)
+		for i in rank {
+			rank[i] = i
+		}
+		for i in rank {
+			k := i + random.next(n-i)
+			rank[i], rank[k] = rank[k], rank[i]
+		}
+		for i in deps {
+			mut count := random.next(maxDeps + 1)
+			for count > 0; count-- {
+				d := random.next(n)
+				if acyclic && rank[d] >= rank[i] {
+					continue
+				}
+				deps[i] = append(deps[i], d)
+			}
+			if random.next(40) == 0 {
+				deps[i] = append(deps[i], -1)
+			}
+		}
+		checkOrder(t, deps, "random graph")
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// Dependencies through links must order the same as the expanded dependencies.
+#test
+fn testOrderLinks(t: &testing::T) {
+	mut random := &Random{state: 2}
+
+	mut round := 0
+	for round < 20000; round++ {
+		n := random.next(16) + 1
+		links := random.next(16)
+
+		// A link depends on elements and previous links, so links are acyclic.
+		mut graph := make([][]int, n+links)
+		mut expanded := make([][]int, n+links)
+		mut i := n
+		for i < len(graph); i++ {
+			mut count := random.next(4)
+			for count > 0; count-- {
+				d := random.next(i)
+				graph[i] = append(graph[i], d)
+				if d < n {
+					expanded[i] = append(expanded[i], d)
+				} else {
+					expanded[i] = append(expanded[i], expanded[d]...)
+				}
+			}
+		}
+		i = 0
+		for i < n; i++ {
+			mut count := random.next(3)
+			for count > 0; count-- {
+				// Elements may depend on any element or link, cycles are possible.
+				d := random.next(n + links)
+				graph[i] = append(graph[i], d)
+				if d < n {
+					expanded[i] = append(expanded[i], d)
+				} else {
+					expanded[i] = append(expanded[i], expanded[d]...)
+				}
+			}
+		}
+
+		mut expected := make([]&int, n)
+		mut got := make([]&int, n)
+		i = 0
+		for i < n; i++ {
+			expected[i] = new(int, i)
+			got[i] = new(int, i)
+		}
+		mut pending := make([]int, len(graph))
+		mut dependents := make([][]int, len(graph))
+		for k in graph {
+			for _, d in graph[k] {
+				pending[k]++
+				dependents[d] = append(dependents[d], k)
+			}
+		}
+
+		orderByPasses(expected, expanded[:n])
+		SortByDependencies(got, pending, dependents)
+
+		for k in expected {
+			if *expected[k] != *got[k] {
+				t.Errorf("round {}: element {} at position {}, expected {}", round, *got[k], k, *expected[k])
+				return
+			}
+		}
+	}
+}

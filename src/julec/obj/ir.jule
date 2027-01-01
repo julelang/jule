@@ -195,49 +195,27 @@ impl IR {
 		return buffer
 	}
 
-	fn appendGlobals(*self, mut p: &sema::Package, mut &buffer: *[]&sema::Var) {
-		for (_, mut f) in p.Files {
-			for (_, mut v) in f.Vars {
-				if v.AST.Token != nil &&
-					v.AST.Flags&(ast::F_CONST|ast::F_EXTERN) == 0 {
-					*buffer = append(*buffer, v)
-				}
-			}
-		}
-	}
-
 	// Returns all globals of main package and used packages.
 	// Ignores external declarations and constants.
-	// If orderDefs is true, orders defines of each package.
 	// Appends used packages first, then the main package.
 	// Appends range data to the Ordered data.
-	fn GetAllGlobals(mut *self, orderDefs: bool): []&sema::Var {
-		// For ordering, all variables should be easy to predict.
-		// They must only have dependency from their own package or used packages.
-		// So, appending globals by used (should be deeply ordered already,
-		// from deeply first dependency to last dependency which is root package)
-		// should be enough. Therefore, perform partial ordering, just for package.
-		// Also globals should be initialized before other packages, by use order.
-		// So, non-partial ordering may break this initialization order.
-		// This order strategy keeps also the package initialization order.
+	//
+	// Globals of each package are in initialization order already, see
+	// [sema::Package.Globals]. Used packages are deeply ordered, from the first
+	// dependency to the root package, so this keeps the package initialization order.
+	fn GetAllGlobals(mut *self): []&sema::Var {
 		let mut buffer: []&sema::Var = nil
 		mut n := len(buffer)
 		for (_, mut u) in self.Used {
 			if !u.Extern {
-				self.appendGlobals(u.Package, &buffer)
-				if orderDefs {
-					order(self.Importer, buffer[n:], true)
-				}
+				buffer = append(buffer, u.Package.Globals...)
 				mut ranges := self.Ordered.Ranges[u.Package]
 				ranges[1] = [n, len(buffer)]
 				self.Ordered.Ranges[u.Package] = ranges
 				n = len(buffer)
 			}
 		}
-		self.appendGlobals(self.Main, &buffer)
-		if orderDefs {
-			order(self.Importer, buffer[n:], true)
-		}
+		buffer = append(buffer, self.Main.Globals...)
 		mut ranges := self.Ordered.Ranges[self.Main]
 		ranges[1] = [n, len(buffer)]
 		self.Ordered.Ranges[self.Main] = ranges
@@ -248,9 +226,8 @@ impl IR {
 	fn Order(mut *self) {
 		// Initialize ranges map.
 		self.Ordered.Ranges = make(map[&sema::Package][2][2]int)
-		// Get globals with internal ordering enabled.
-		// See the GetAllGlobals for the ordering details.
-		self.Ordered.Globals = self.GetAllGlobals(true)
+		// Globals are ordered by the semantic analysis.
+		self.Ordered.Globals = self.GetAllGlobals()
 		// Get structures with internal ordering enabled.
 		// See the GetAllStructures for the ordering details.
 		self.Ordered.Structs = self.getAllStructures(true)

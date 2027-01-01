@@ -23,8 +23,8 @@ let sharedOrderTests = [
 	"fn f(): int { return q }\nfn g(): int { return f() }\nlet a: int = f()\nlet b: int = g()\nlet c: int = f() + a\nlet q: int = 1",
 ]
 
-// Returns the file table of the code and the first error message.
-fn analyzeInitCode(t: &testing::T, code: string): (&SymTab, string) {
+// Returns the package of the code and the first error message.
+fn analyzeInitCode(t: &testing::T, code: string): (&Package, string) {
 	mut fs := token::FileSet.New("/jule/sema/initcycle")
 	fs.ID = 0
 	fs.Fill([]byte(code))
@@ -38,11 +38,11 @@ fn analyzeInitCode(t: &testing::T, code: string): (&SymTab, string) {
 		t.Errorf("parser issue: {}", finfo.Errors[0].Text)
 		return nil, ""
 	}
-	mut table, logs := AnalyzeFile(finfo.AST, &testImporter{filesets: [fs]}, Default)
+	mut pkg, logs := AnalyzePackage([finfo.AST], &testImporter{filesets: [fs]}, Default)
 	if len(logs) > 0 {
-		return table, logs[0].Text
+		return pkg, logs[0].Text
 	}
-	return table, ""
+	return pkg, ""
 }
 
 #test
@@ -56,24 +56,44 @@ fn testSharedReferenceCycles(t: &testing::T) {
 }
 
 #test
-fn testSharedReferenceDepends(t: &testing::T) {
+fn testSharedReferenceOrder(t: &testing::T) {
 	for i, code in sharedOrderTests {
-		mut table, err := analyzeInitCode(t, code)
-		if err != "" {
+		mut pkg, err := analyzeInitCode(t, code)
+		if pkg == nil || err != "" {
 			t.Errorf("#{} unexpected error: {}", i, err)
 			continue
 		}
-		for _, v in table.Vars {
-			if v.AST.Name == "q" {
-				continue
-			}
-			mut found := false
-			for _, d in v.Depends {
-				found = found || d.AST.Name == "q"
-			}
-			if !found {
-				t.Errorf("#{} variable {} does not depend on q", i, v.AST.Name)
-			}
+		// All of the other variables need "q", so it must be the first one.
+		if len(pkg.Globals) == 0 || pkg.Globals[0].AST.Name != "q" {
+			t.Errorf("#{} variable q is not initialized first", i)
+		}
+	}
+}
+
+// Codes without cycles, each with the expected initialization order.
+let initOrderTests = [
+	["let a: int = b\nlet b: int = c\nlet c: int = 1", "c b a "],
+	["fn f(): int { return b }\nlet a: int = f()\nlet b: int = c\nlet c: int = 1", "c b a "],
+	["let a: int = b + c\nlet b: int = d\nlet c: int = d\nlet d: int = 1", "d b c a "],
+	["fn f(): int { return b + c }\nlet a: int = f() + b\nlet b: int = c\nlet c: int = 1", "c b a "],
+	["fn g[T](x: T): int { return q }\nlet a: int = g(1)\nlet q: int = p\nlet p: int = 1", "p q a "],
+	["let a: int = f()\nlet b: int = 2\nfn f(): int { return c }\nlet c: int = 1", "b c a "],
+]
+
+#test
+fn testInitOrder(t: &testing::T) {
+	for i, test in initOrderTests {
+		mut pkg, err := analyzeInitCode(t, test[0])
+		if pkg == nil || err != "" {
+			t.Errorf("#{} unexpected error: {}", i, err)
+			continue
+		}
+		mut names := ""
+		for _, v in pkg.Globals {
+			names += v.AST.Name + " "
+		}
+		if names != test[1] {
+			t.Errorf("#{} initialization order: expected \"{}\", got \"{}\"", i, test[1], names)
 		}
 	}
 }

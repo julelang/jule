@@ -1,0 +1,170 @@
+// Copyright 2027 The Jule Project Contributors. All rights reserved.
+// Use of this source code is governed by a BSD 3-Clause
+// license that can be found in the LICENSE file.
+
+// Reorders s by its dependency graph, consuming the pending counts of the graph.
+// pending[n] is the number of dependencies to be ordered before the element n,
+// dependents[n] lists the elements which depend to the element n.
+//
+// The first len(s) elements of the graph are the elements of s. The others are
+// links: they are not ordered, a link is satisfied as soon as all of its
+// dependencies are. So dependencies can be indirect without listing all of the
+// transitive ones for each element. Links must not depend on each other cyclically.
+//
+// The result is the order of repeated left to right passes over the unordered elements:
+// an element whose dependencies are ordered is swapped to the end of the ordered part,
+// and a pass which cannot order anything accepts the first unordered element, because
+// the remaining ones depend on each other. Generic structures can do this even if their
+// instances do not, and instances are ordered by the code generator.
+//
+// The passes are not performed, only the elements which become ready are visited.
+// So it takes O((V+E) log V) time instead of scanning s again and again.
+fn SortByDependencies[T](mut s: []&T, mut pending: []int, dependents: [][]int) {
+	// at[p] is the element at position p, pos[n] is the position of the element n.
+	// Positions below "ordered" are final.
+	mut at := make([]int, len(s))
+	mut pos := make([]int, len(s))
+	mut waiting := make([]int, 0, len(s)) // Ready elements of the next pass.
+	for i in s {
+		at[i] = i
+		pos[i] = i
+		if pending[i] == 0 {
+			waiting = append(waiting, i)
+		}
+	}
+
+	// Satisfy the links which have no dependencies. Collect them first,
+	// because releasing changes the pending counts.
+	let mut free: []int
+	mut link := len(s)
+	for link < len(pending); link++ {
+		if pending[link] == 0 {
+			free = append(free, link)
+		}
+	}
+	for _, n in free {
+		waiting = release(n, len(s), pending, dependents, waiting)
+	}
+
+	mut released := make([]int, 0, len(s)) // Elements which become ready, reused buffer.
+	let mut ready: minHeap // Positions of the ready elements of the current pass.
+	mut ordered := 0
+	for ordered < len(s) {
+		for _, n in waiting {
+			ready.push(pos[n])
+		}
+		waiting = waiting[:0]
+
+		if len(ready.items) == 0 {
+			// Nothing can be ordered, accept the first unordered element.
+			n := at[ordered]
+			ordered++
+			released = release(n, len(s), pending, dependents, released[:0])
+			for _, d in released {
+				if pos[d] >= ordered {
+					waiting = append(waiting, d)
+				}
+			}
+			continue
+		}
+
+		for len(ready.items) > 0 {
+			// The pass arrived to the position j, order its element.
+			j := ready.pop()
+			n := at[j]
+			first := at[ordered]
+			at[ordered], at[j] = n, first
+			pos[n], pos[first] = ordered, j
+			s[ordered], s[j] = s[j], s[ordered]
+			ordered++
+
+			released = release(n, len(s), pending, dependents, released[:0])
+			for _, d in released {
+				if pos[d] < ordered {
+					continue
+				}
+				if pos[d] > j {
+					ready.push(pos[d]) // The current pass will arrive to it.
+				} else {
+					waiting = append(waiting, d)
+				}
+			}
+		}
+	}
+}
+
+// Satisfies the dependencies on the element n. Appends the elements below count
+// which become ready to ready and returns it. Links which become ready are
+// released immediately.
+fn release(n: int, count: int, mut pending: []int, dependents: [][]int, mut ready: []int): []int {
+	let mut links: []int // Ready links to be released.
+	mut k := n
+	for {
+		for _, d in dependents[k] {
+			pending[d]--
+			if pending[d] != 0 {
+				continue
+			}
+			if d < count {
+				ready = append(ready, d)
+			} else {
+				links = append(links, d)
+			}
+		}
+		if len(links) == 0 {
+			break
+		}
+		k = links[len(links)-1]
+		links = links[:len(links)-1]
+	}
+	return ready
+}
+
+// Binary min-heap of integers.
+struct minHeap {
+	items: []int
+}
+
+impl minHeap {
+	fn push(mut *self, x: int) {
+		self.items = append(self.items, x)
+		mut i := len(self.items) - 1
+		for i > 0 {
+			parent := (i - 1) / 2
+			if self.items[parent] <= x {
+				break
+			}
+			self.items[i] = self.items[parent]
+			i = parent
+		}
+		self.items[i] = x
+	}
+
+	// Removes and returns the smallest item. The heap must not be empty.
+	fn pop(mut *self): int {
+		top := self.items[0]
+		last := self.items[len(self.items)-1]
+		self.items = self.items[:len(self.items)-1]
+		n := len(self.items)
+		if n == 0 {
+			return top
+		}
+		mut i := 0
+		for {
+			mut child := 2*i + 1
+			if child >= n {
+				break
+			}
+			if child+1 < n && self.items[child+1] < self.items[child] {
+				child++
+			}
+			if last <= self.items[child] {
+				break
+			}
+			self.items[i] = self.items[child]
+			i = child
+		}
+		self.items[i] = last
+		return top
+	}
+}

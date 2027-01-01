@@ -4,6 +4,7 @@
 
 use "std/jule/ast"
 use "std/jule/sema"
+use "std/jule/token"
 
 // Collection for ordered defines.
 struct OrderedDefines {
@@ -13,81 +14,47 @@ struct OrderedDefines {
 	Ranges: map[&sema::Package][2][2]int
 
 	Structs: []&sema::Struct
-	Globals: []&sema::Var
+	Globals: []&sema::Var // In initialization order, see [sema::Package.Globals].
 }
 
-// Reports whether type in correct order by dependencies.
-fn isOrdered[T](mut importer: sema::Importer, t: &T, s: []&T, partial: bool): bool {
-lookup:
-	for _, d in t.Depends {
-		dAST := d.AST
-		const match type T {
-		| sema::Var:
-			if dAST.Flags&(ast::F_CONST|ast::F_EXTERN) != 0 {
-				// Skip constant or external variables for dependency analysis.
-				// It is not cost for runtime, so it is not an real-memory dependency.
-				continue
-			}
-		| sema::Struct:
+// Reports whether the files of the tokens are in the same package directory.
+fn samePackage(mut importer: sema::Importer, a: &token::Token, b: &token::Token): bool {
+	return a.FileSetID == b.FileSetID ||
+		importer.GetFileSet(a.FileSetID).Dir() == importer.GetFileSet(b.FileSetID).Dir()
+}
+
+// Orders structures by their dependencies.
+// All dependencies should came before the referencer after order.
+// If partial ordering enabled, it assumes the dependencies from other packages
+// should ordered correctly.
+fn order(mut importer: sema::Importer, mut s: []&sema::Struct, partial: bool) {
+	// The dependency graph of s, see [sema::SortByDependencies].
+	mut index := make(map[&sema::Struct]int, len(s))
+	for i, t in s {
+		index[t] = i
+	}
+	mut pending := make([]int, len(s))
+	mut dependents := make([][]int, len(s))
+	for i, t in s {
+		for _, d in t.Depends {
+			dAST := d.AST
 			if dAST.Flags&ast::F_EXTERN != 0 {
 				// Skip external structures for dependency analysis.
 				// It is not cost for runtime, so it is not an real-memory dependency.
 				continue
 			}
-		}
 
-		if partial {
-			dASTFile := importer.GetFileSet(dAST.Token.FileSetID)
-			tASTFile := importer.GetFileSet(t.AST.Token.FileSetID)
-			if dASTFile.Dir() != tASTFile.Dir() {
+			if partial && !samePackage(importer, dAST.Token, t.AST.Token) {
 				continue
 			}
-		}
 
-		for _, o in s {
-			if d == o {
-				continue lookup
+			// A dependency which is not in s is never ordered, so t stays pending.
+			pending[i]++
+			j, ok := index[d]
+			if ok {
+				dependents[j] = append(dependents[j], i)
 			}
 		}
-		// Dependency is not ordered.
-		// All dependencies should be ordered first.
-		return false
 	}
-	return true
-}
-
-// Orders defines s by their dependencies.
-// All dependencies should came before the referencer after order.
-// If partial ordering enabled, it assumes the dependencies from other packages
-// should ordered correctly.
-fn order[T](mut importer: sema::Importer, mut s: []&T, partial: bool) {
-	mut i := 0
-repeat:
-	mut n := i
-	mut j := i
-iter:
-	for j < len(s); j++ {
-		mut t := s[j]
-		for _, o in s[:i] {
-			if t == o {
-				// Do not iterate if already iterated and added to ordered list.
-				continue iter
-			}
-		}
-		if isOrdered(importer, t, s[:i], partial) {
-			if i != j {
-				s[i], s[j] = s[j], s[i]
-			}
-			i++
-		}
-	}
-	if i < len(s) {
-		if i == n {
-			// Nothing could be ordered, the remaining declarations depend on each other.
-			// Generic structures can do this even if their instances do not,
-			// and instances are ordered by the code generator. So skip one of them.
-			i++
-		}
-		goto repeat
-	}
+	sema::SortByDependencies(s, pending, dependents)
 }

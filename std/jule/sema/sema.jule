@@ -390,6 +390,7 @@ struct sema {
 	flags:    int
 	step:     int
 	names:    nameIndex // Lookup index of the symbols of the files.
+	globals:  []&Var    // Global variables of the package in initialization order.
 }
 
 impl Lookup for sema {
@@ -722,6 +723,7 @@ impl sema {
 			if !imp.Extern {
 				mut sema := semas[i]
 				sema.check()
+				imp.Package.Globals = sema.globals
 			}
 		}
 		return true
@@ -3163,9 +3165,11 @@ impl sema {
 		return false
 	}
 
-	// Checks initialization cycles of global variables and collects
-	// the globals which are needed to initialize each of them.
+	// Checks initialization cycles of global variables and
+	// orders the ones which are initialized at runtime.
 	fn checkInitializationCycles(mut &self) {
+		base := len(self.meta.refs.comps)
+		let mut globals: []&Var
 		for (_, mut file) in self.files {
 			for (_, mut v) in file.Vars {
 				mut node := self.meta.refs.visit(v.Refers)
@@ -3177,11 +3181,13 @@ impl sema {
 					self.pushErr(v.AST.Token, "illegal cross cycle in declaration:\n"+message.String())
 					return
 				}
-				// Variable v needs these globals for initialization.
-				// So add them to v.Depends for correct collection of dependencies.
-				v.Depends = append(v.Depends, node.globals...)
+				if v.AST.Token != nil && v.AST.Flags&(ast::F_CONST|ast::F_EXTERN) == 0 {
+					globals = append(globals, v)
+				}
 			}
 		}
+		self.meta.refs.sortVars(globals, base)
+		self.globals = globals
 	}
 
 	// Checks all types of all package files.

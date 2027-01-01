@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD 3-Clause
 // license that can be found in the LICENSE file.
 
+use "std/jule/ast"
+
 // Returns the reference stack of the referred define, nil if it has no stack.
 fn refStackOf(mut ref: any): &ReferenceStack {
 	match type ref {
@@ -16,41 +18,22 @@ fn refStackOf(mut ref: any): &ReferenceStack {
 	}
 }
 
-// Set of variables in insertion order.
-struct varSet {
-	vars: []&Var
-	seen: map[uintptr]bool // Addresses of the variables, made on the first add.
-}
-
-impl varSet {
-	fn add(mut *self, mut v: &Var) {
-		if self.seen == nil {
-			self.seen = make(map[uintptr]bool)
-		}
-		key := uintptr(v)
-		_, exist := self.seen[key]
-		if !exist {
-			self.seen[key] = true
-			self.vars = append(self.vars, v)
-		}
-	}
-}
-
 // Node of a reference stack in the reference graph.
 struct refNode {
-	stack:   &ReferenceStack // Keeps the stack alive, so its address cannot be reused.
-	index:   int             // Visiting order of the node.
-	low:     int             // Lowest index reachable from the node.
-	comp:    int             // Component of the node, zero until it is completed.
-	globals: []&Var          // Global variables which are reachable from the component.
+	stack: &ReferenceStack // Keeps the stack alive, so its address cannot be reused.
+	index: int             // Visiting order of the node.
+	low:   int             // Lowest index reachable from the node.
+	comp:  int             // Component of the node, zero until it is completed.
 }
 
-// Strongly connected components of the reference graph, by Tarjan's algorithm.
-// Completed components are kept, so the next packages do not visit them again.
+// Reference graph of the program, used to detect initialization cycles and to
+// order the initialization of global variables. It is condensed into strongly
+// connected components by Tarjan's algorithm. Completed components are kept,
+// so the next packages do not visit them again.
 struct refGraph {
 	nodes:   map[uintptr]&refNode // Nodes by the address of the reference stack.
 	pending: []&refNode           // Visited nodes of incomplete components.
-	comps:   int                  // Count of the completed components.
+	comps:   [][]&refNode         // Completed components, component n is at n-1.
 	cyclic:  map[uintptr]bool     // Variables which refer to themselves, by address.
 }
 
@@ -91,45 +74,100 @@ impl refGraph {
 
 	// Completes the component which is on the pending list from the top index.
 	fn complete(mut *self, top: int) {
-		mut members := self.pending[top:]
-		self.comps++
+		// Copy the members, the pending list reuses its buffer.
+		mut members := make([]&refNode, 0, len(self.pending)-top)
+		members = append(members, self.pending[top:]...)
+		self.pending = self.pending[:top]
+		self.comps = append(self.comps, members)
+		comp := len(self.comps)
 		for (_, mut m) in members {
-			m.comp = self.comps
+			m.comp = comp
 		}
 
-		// Collect the globals which are reachable from the component.
-		// Components of the successors are already completed.
-		let mut globals: varSet
+		// A variable which is referred inside of the component is reachable from itself.
 		for (_, mut m) in members {
 			mut i := 0
 			for i < m.stack.Len(); i++ {
 				mut ref := m.stack.At(i)
-				mut next := refStackOf(ref)
-				if next == nil {
-					continue
-				}
-				mut succ := self.nodes[uintptr(next)]
 				match type ref {
 				| &Var:
 					mut v := ref.(&Var)
-					if succ.comp == self.comps {
-						// The variable is reachable from itself.
+					if v.Refers != nil && self.nodes[uintptr(v.Refers)].comp == comp {
 						self.cyclic[uintptr(v)] = true
-					}
-					if v.Scope == nil {
-						globals.add(v)
-					}
-				}
-				if succ.comp != self.comps {
-					for (_, mut v) in succ.globals {
-						globals.add(v)
 					}
 				}
 			}
 		}
-		for (_, mut m) in members {
-			m.globals = globals.vars
+	}
+
+	// Sorts the global variables of a package into their initialization order.
+	// The variables must be visited already and must not have cycles.
+	//
+	// The base is the count of the components which were completed before the
+	// package. They cannot reach the variables of the package, so they are skipped.
+	fn sortVars(mut *self, mut vars: []&Var, base: int) {
+		// The dependency graph, see [SortByDependencies]. The first elements are
+		// the variables, the others are links: components which are between the
+		// variables, such as functions, structures and constants.
+		mut pending := make([]int, len(vars))
+		mut dependents := make([][]int, len(vars))
+		mut elements := make(map[uintptr]int, len(vars)) // Variables by address.
+		for (i, mut v) in vars {
+			elements[uintptr(v)] = i
 		}
-		self.pending = self.pending[:top]
+		let mut links: []int           // Component of the element len(vars)+i is links[i].
+		mut linkOf := make(map[int]int) // Element of the component.
+
+		mut e := 0
+		for e < len(pending); e++ {
+			let mut comp: int
+			if e < len(vars) {
+				comp = self.nodes[uintptr(vars[e].Refers)].comp
+			} else {
+				comp = links[e-len(vars)]
+			}
+			for (_, mut m) in self.comps[comp-1] {
+				mut i := 0
+				for i < m.stack.Len(); i++ {
+					mut ref := m.stack.At(i)
+					mut next := refStackOf(ref)
+					if next == nil {
+						continue
+					}
+					match type ref {
+					| &Var:
+						mut v := ref.(&Var)
+						// A variable which is initialized at runtime is a dependency
+						// itself, its own dependencies are not repeated here.
+						// Constant and external ones are only links.
+						if v.Scope == nil && v.AST.Flags&(ast::F_CONST|ast::F_EXTERN) == 0 {
+							j, ok := elements[uintptr(v)]
+							// Variables of other packages are initialized already.
+							if ok {
+								pending[e]++
+								dependents[j] = append(dependents[j], e)
+							}
+							continue
+						}
+					}
+					succ := self.nodes[uintptr(next)].comp
+					if succ == comp || succ <= base {
+						continue
+					}
+					mut j, ok := linkOf[succ]
+					if !ok {
+						j = len(pending)
+						linkOf[succ] = j
+						links = append(links, succ)
+						pending = append(pending, 0)
+						dependents = append(dependents, nil)
+					}
+					pending[e]++
+					dependents[j] = append(dependents[j], e)
+				}
+			}
+		}
+
+		SortByDependencies(vars, pending, dependents)
 	}
 }
