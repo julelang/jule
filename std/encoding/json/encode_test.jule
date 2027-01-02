@@ -4,6 +4,7 @@
 
 use "std/encoding"
 use "std/encoding/base64"
+use "std/strings"
 use "std/testing"
 
 fn encodeMapXKey[Map](t: &testing::T, m: Map, kind: string) {
@@ -417,11 +418,22 @@ struct taggedFields {
 #test
 fn testTaggedFields(t: &testing::T) {
 	mut tf := taggedFields{10, 20, 30, 40, 50, 60, "<foo>", "&baz&"}
-	data := Encode(tf) catch {
+	mut data := Encode(tf) catch {
 		t.Errorf("tagged fields throws error for Encode")
 		return
 	}
-	if string(data) != `{"Foo":10,"foo1":30,"baz":40,"\u003cfoo\u003e":"\u003cfoo\u003e","\u0026foo\u0026":"\u0026baz\u0026"}` {
+	if string(data) != `{"Foo":10,"foo1":30,"baz":40,"<foo>":"<foo>","&foo&":"&baz&"}` {
+		t.Errorf("tagged fields encode incorrect")
+		return
+	}
+	mut buf := new(strings::Builder)
+	mut enc := Encoder.New(buf)
+	enc.SetEscapeHTML(true)
+	enc.Encode(tf) catch {
+		t.Errorf("tagged fields throws error for Encoder.Encode")
+		return
+	}
+	if buf.String() != `{"Foo":10,"foo1":30,"baz":40,"\u003cfoo\u003e":"\u003cfoo\u003e","\u0026foo\u0026":"\u0026baz\u0026"}`+"\n" {
 		t.Errorf("tagged fields encode incorrect")
 		return
 	}
